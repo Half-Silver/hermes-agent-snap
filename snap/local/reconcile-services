@@ -7,8 +7,8 @@
 #   $SNAP_COMMON/config.yaml (settings)
 # but the web UI has no way to start/stop the snap's systemd daemons. This
 # script bridges that gap: it reads the config and reconciles the `gateway`
-# service so that filling in a messaging token on the config page is enough to
-# bring the gateway up (and removing it takes the gateway down).
+# service: it keeps the gateway running and enabled at boot, and restarts it
+# so a new messaging token / API-server setting from the config page connects.
 #
 # Called by:
 #   * snap/hooks/configure   — on every `snap set …`
@@ -19,7 +19,8 @@
 # Operator override (snap config key `gateway-service`):
 #   enabled  → gateway always on
 #   disabled → gateway always off
-#   auto     → on iff a messaging token OR the API server is configured (default)
+#   auto     → on (default). The gateway also hosts the cron scheduler, so it
+#              runs with or without a messaging token or the API server.
 # ─────────────────────────────────────────────────────────────────────────────
 set -u
 
@@ -41,11 +42,14 @@ svc_active() {
 }
 
 # --- Desired gateway state ---------------------------------------------------
-# Default: governed by whether any messaging platform token is configured.
-gateway_wanted=0
-gateway_reason=""
+# Default on: besides messaging platforms and the API server, the gateway runs
+# the cron scheduler, so it must not depend on a token being set. Gating it on
+# one left a gateway started from the dashboard `disabled`, so it never came
+# back after a reboot. The reasons below only label the log line.
+gateway_wanted=1
+gateway_reason="cron scheduler"
 for k in TELEGRAM_BOT_TOKEN DISCORD_BOT_TOKEN SLACK_BOT_TOKEN; do
-    if has_env "$k"; then gateway_wanted=1; gateway_reason="messaging platform"; fi
+    if has_env "$k"; then gateway_reason="messaging platform"; fi
 done
 
 # The OpenAI-compatible API server is hosted BY the gateway process, so an
@@ -53,8 +57,7 @@ done
 # configured. Without this, setting API_SERVER_ENABLED from the web UI would
 # silently do nothing: the endpoint only exists while the gateway is up.
 if grep -Eqi '^API_SERVER_ENABLED=(1|true|yes|on)$' "$ENV_FILE" 2>/dev/null; then
-    gateway_wanted=1
-    gateway_reason="${gateway_reason:+$gateway_reason + }API server"
+    gateway_reason="$gateway_reason + API server"
 fi
 
 # Operator override wins over token detection.
@@ -70,13 +73,16 @@ if [ "$gateway_wanted" = "1" ]; then
     if svc_active gateway; then
         log "gateway active — restarting to load current config"
         snapctl restart "$SNAP_NAME.gateway" || log "WARN: restart failed"
+        # A running gateway may still be disabled (started by hand or from the
+        # dashboard); restart alone would leave it off after the next reboot.
+        snapctl start --enable "$SNAP_NAME.gateway" || log "WARN: enable failed"
     else
         log "starting gateway (${gateway_reason:-configured})"
         snapctl start --enable "$SNAP_NAME.gateway" || log "WARN: start failed"
     fi
 else
     if svc_active gateway; then
-        log "no messaging platform and no API server — stopping gateway"
+        log "gateway-service=disabled — stopping gateway"
         snapctl stop --disable "$SNAP_NAME.gateway" || log "WARN: stop failed"
     fi
 fi

@@ -142,9 +142,22 @@ if [ -n "$DASH_USER" ] && [ -n "$DASH_PW_HASH" ] && [ -z "$DASH_SECRET" ]; then
     snapctl set dashboard-session-secret="$DASH_SECRET" 2>/dev/null || true
 fi
 
+# The dashboard picks its bind once, at start: 0.0.0.0 when credentials
+# exist, loopback otherwise (upstream refuses a non-loopback bind without an
+# auth provider). So a credential change must restart it, or a password set
+# from Control Tower / `snap set` leaves it stuck on 127.0.0.1.
+dash_auth_fp() {
+    grep -E '^HERMES_DASHBOARD_BASIC_AUTH_(USERNAME|PASSWORD_HASH|SECRET)=' \
+        "$ENV_FILE" 2>/dev/null | sort
+}
+DASH_AUTH_BEFORE=$(dash_auth_fp)
 write_env_kv "HERMES_DASHBOARD_BASIC_AUTH_USERNAME"      "$DASH_USER"
 write_env_kv "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH" "$DASH_PW_HASH"
 write_env_kv "HERMES_DASHBOARD_BASIC_AUTH_SECRET"        "$DASH_SECRET"
+if [ "$(dash_auth_fp)" != "$DASH_AUTH_BEFORE" ] \
+    && [ "$(snapctl get dashboard-service 2>/dev/null)" != "disabled" ]; then
+    snapctl restart "all-dev-hermesagent.dashboard" 2>/dev/null || true
+fi
 
 # --- Simulated-system identity ---
 # git aborts a commit with no user.name/user.email, which is a dead end for an
@@ -169,8 +182,8 @@ chmod 644 "$ENV_FILE" "$CONFIG_FILE"
 # --- Service Control ---
 # enabled/disabled are explicit operator overrides. For `gateway-service` the
 # value `auto` (the default) is intentionally a no-op here — the gateway is then
-# governed by reconcile-services below, which starts it iff a messaging token is
-# configured. agent/acp/dashboard remain straightforward on/off toggles.
+# governed by reconcile-services below, which keeps it running and enabled at
+# boot. agent/acp/dashboard remain straightforward on/off toggles.
 handle_service() {
     snap_key="$1"
     service_name="$2"

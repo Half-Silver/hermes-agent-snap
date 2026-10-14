@@ -26,10 +26,9 @@ hermes_sim_bootstrap
 snapctl set agent-service="disabled"
 snapctl set acp-service="disabled"
 snapctl set dashboard-service="enabled"
-# gateway-service: "auto" → the config-watcher / configure hook bring the
-# gateway up automatically once a messaging token is configured (from the web
-# UI or `snap set`), and take it down when none is set. Use "enabled"/"disabled"
-# to override and pin it on/off.
+# gateway-service: "auto" → the gateway always runs (it hosts the cron
+# scheduler too) and is restarted when a messaging token or API-server setting
+# changes, from the web UI or `snap set`. Use "disabled" to pin it off.
 snapctl set gateway-service="auto"
 # config-watcher: applies web-UI config changes (the dashboard writes .env but
 # can't restart daemons). Keep enabled on a headless box; "disabled" turns the

@@ -10,7 +10,7 @@ So there are two hats here:
 - **Upstream Hermes development** — the Python agent itself (`run_agent.py`, `cli.py`, `tools/`, `gateway/`, …). Periodically merged from `upstream/main`.
 - **Snap/deployment packaging** — `snap/` and the `SNAP-CONFIG.md` / `NUC-DEPLOYMENT-LOG.md` docs. This is the fork's reason to exist and is **not** in upstream.
 
-Note `pyproject.toml` tracks upstream while the snap (`snap/snapcraft.yaml`) versions independently — currently `0.16.0`. GitHub workflows are disabled in this fork (see `.github/workflows-disabled/`); CI does not run here, so run checks locally.
+Note `pyproject.toml` tracks upstream while the snap (`snap/snapcraft.yaml`) versions independently — currently `0.19.0`. GitHub workflows are disabled in this fork (see `.github/workflows-disabled/`); CI does not run here, so run checks locally.
 
 ## Read AGENTS.md first
 
@@ -84,17 +84,18 @@ These are the highest-consequence items from AGENTS.md — read it for the rest.
 
 The snap is named **`all-dev-hermesagent`**, `confinement: strict`, `base: core24`. Built with snapcraft from `snap/snapcraft.yaml`.
 
-Parts: `web-frontend` (builds `web/` → `hermes_cli/web_dist`), `hermes` (Python `.[all]` + `uv` + the staged CLI and build toolchain — see *The simulated system* below), `browser-tools` (the **Node runtime**, `agent-browser`, Playwright/Camoufox libs), and `wrappers` (`hermes-wrapper`, `hermes-env`, `config-watcher`, `reconcile-services`, `hermes-sim-doctor`).
+Parts: `web-frontend` (builds `web/` → `hermes_cli/web_dist`), `hermes` (Python `.[all,messaging]` + `uv` + the staged CLI and build toolchain — see *The simulated system* below), `browser-tools` (the **Node runtime**, `agent-browser`, Playwright/Camoufox libs), and `wrappers` (`hermes-wrapper`, `hermes-env`, `config-watcher`, `reconcile-services`, `hermes-sim-doctor`).
 
 `browser-tools` fetches and stages Node explicitly rather than using `plugin: npm` + `npm-include-node`. That combination is a trap: `override-build` **replaces** the plugin's build step, including the one that stages the Node runtime, so the snap shipped no `node`/`npm`/`npx` at all through 0.14.0 and every browser tool was dead. Any `npm install -g` in a part must pass `--prefix "$CRAFT_PART_INSTALL"` or it installs onto the build host instead of into the snap.
 
-Snap apps/daemons (all `install-mode: disable` except the `hermes` CLI, `config-watcher` and `sim-doctor`): `agent`, `acp`, `dashboard` (web UI on **port 9119**), `gateway`, `config-watcher`, and `sim-doctor` (environment self-check). Hooks: `configure`, `install`, plus the four CT hooks below.
+Snap apps/daemons (all `install-mode: disable` except the `hermes` CLI, `gateway`, `config-watcher` and `sim-doctor`): `agent`, `acp`, `dashboard` (web UI on **port 9119**), `gateway`, `config-watcher`, and `sim-doctor` (environment self-check). Hooks: `configure` and `install` only.
 
 **There is no Control Tower integration as of 0.16.0 — the CT engine plugin is deprecated.** Removed: the bundled `ct-engine` app, the `all-snap-plugin` part, the `ct-engine-bin`/`ct-engine-ipc` content plugs, the `ct-client` hook calls, the `pre-refresh`/`post-refresh`/`remove` hooks (they existed only to call it), the `ct-*` snap config defaults, and `plugin.yaml` / `CONTROL-TOWER.md`. Dropping the part also removed this snap's build-time dependency on a sibling `../all_snap_plugin` checkout. Don't reintroduce any of it.
 
 ### Two things a packaged build must ship that a checkout gets for free
 
 - **The TUI bundle.** The dashboard's Chat tab is the Ink/React TUI over a PTY. A wheel never ships `ui-tui/`, so `web-frontend` builds it and stages `hermes_cli/tui_dist/entry.js` (what `_find_bundled_tui()` probes; `scripts/build.mjs` emits one self-contained file). Miss it and Chat dies with `Chat unavailable: 1`.
+- **Messaging libraries.** Upstream moved Telegram/Discord/Slack out of `[all]` into `tools/lazy_deps.py` (pip-installed on first use). `$SNAP` is read-only, so that install fails and the gateway reports the library missing — hence `.[all,messaging]`. Every other lazy backend is redirected by `hermes-env` (`HERMES_DISABLE_LAZY_INSTALLS=1` + `HERMES_LAZY_INSTALL_TARGET=$SNAP_COMMON/lazy-packages`, mirroring the Docker image). After an upstream merge, check that `[all]` hasn't shed anything else the snap's config exposes.
 - **The API server is not a daemon.** `API_SERVER_ENABLED` runs an OpenAI-compatible endpoint (default port 8642) *inside the gateway process*. So enabling it must also start the gateway — `reconcile-services` treats it like a messaging token, and `config-watcher` fingerprints the `API_SERVER_*` keys so a web-UI change takes effect.
 
 The one deliberate patch to upstream Python is `_dispatch_via_snapctl_if_snap()` in `hermes_cli/gateway.py`: snapd owns the gateway daemon, so `hermes gateway start|stop|restart` must dispatch through `snapctl`. Without it the dashboard's gateway buttons fall through to a linger fallback advising `sudo loginctl enable-linger root` — wrong for a snap and impossible under confinement. Re-apply it after an upstream merge.
@@ -110,6 +111,6 @@ Two rules that are easy to get wrong:
 
 Anything the agent shells out to must be a `stage-package` — under confinement the host's copies are invisible. Grep for new `shutil.which("…")` call sites after an upstream merge. `sudo all-dev-hermesagent.sim-doctor` verifies the whole layer functionally (compiles a binary, makes a git commit, checks the layout mounts) and exits non-zero on failure.
 
-**Configuration is done with `snap set all-dev-hermesagent <key>=<value>`** — the `configure` hook routes each key to either `/var/snap/all-dev-hermesagent/common/.env` (API keys/tokens) or `.../config.yaml` (settings). The key→destination mapping is documented in `SNAP-CONFIG.md`. Service toggles: `dashboard-service` / `gateway-service` / `agent-service` / `acp-service` = `enabled`|`disabled`.
+**Configuration is done with `snap set all-dev-hermesagent <key>=<value>`** — the `configure` hook routes each key to either `/var/snap/all-dev-hermesagent/common/.env` (API keys/tokens) or `.../config.yaml` (settings). The key→destination mapping is documented in `SNAP-CONFIG.md`. Service toggles: `dashboard-service` / `gateway-service` / `agent-service` / `acp-service` = `enabled`|`disabled`. `gateway-service` defaults to `auto`, which means always on and enabled at boot (the gateway also hosts the cron scheduler); `reconcile-services` and the snapctl dispatch both `start --enable`, since a bare `restart` leaves a disabled daemon off after reboot. The dashboard binds `0.0.0.0` only when a login is set (upstream refuses an unauthenticated non-loopback bind); the configure hook restarts it when the credentials change.
 
 See `NUC-DEPLOYMENT-LOG.md` for the deploy/connect/verify command sequence used on the target device (Basil-nuc).

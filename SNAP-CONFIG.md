@@ -336,7 +336,7 @@ LLM keys need no restart — the agent re-reads `.env` each turn.
 |---|---|
 | `sudo snap set all-dev-hermesagent dashboard-service=enabled` | Start the web dashboard (default: **enabled**) |
 | `sudo snap set all-dev-hermesagent dashboard-service=disabled` | Stop the web dashboard |
-| `sudo snap set all-dev-hermesagent gateway-service=auto` | **Default.** Gateway runs when a messaging token **or** the API server is configured; comes up automatically when you add either (web UI or `snap set`), stops when neither is set |
+| `sudo snap set all-dev-hermesagent gateway-service=auto` | **Default.** Gateway always runs and starts at boot (it also hosts the cron scheduler); restarts automatically when you add or change a messaging token or the API server (web UI or `snap set`) |
 | `sudo snap set all-dev-hermesagent gateway-service=enabled` | Pin the messaging gateway on (overrides `auto`) |
 | `sudo snap set all-dev-hermesagent gateway-service=disabled` | Pin the messaging gateway off (overrides `auto`) |
 | `sudo snap set all-dev-hermesagent agent-service=enabled` | Start the AI agent daemon |

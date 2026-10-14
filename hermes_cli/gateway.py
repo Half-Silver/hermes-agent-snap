@@ -1961,12 +1961,24 @@ def _dispatch_via_snapctl_if_snap(action: str) -> bool:
     snapctl = shutil.which("snapctl") or "/usr/bin/snapctl"
     if not os.path.exists(snapctl):
         return False
+    service = f"{snap_name}.gateway"
+    # Plain start/restart leave the daemon's boot-time state alone, so a
+    # gateway brought up from the dashboard vanished on the next reboot.
+    # Start and restart enable it; stop disables it.
+    if action == "start":
+        commands = [[snapctl, "start", "--enable", service]]
+    elif action == "stop":
+        commands = [[snapctl, "stop", "--disable", service]]
+    elif action == "restart":
+        commands = [
+            [snapctl, "restart", service],
+            [snapctl, "start", "--enable", service],
+        ]
+    else:
+        commands = [[snapctl, action, service]]
     try:
-        subprocess.run(
-            [snapctl, action, f"{snap_name}.gateway"],
-            check=True,
-            timeout=120,
-        )
+        for cmd in commands:
+            subprocess.run(cmd, check=True, timeout=120)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
         return False
     print(f"\u2713 Gateway {action} dispatched via snapctl ({snap_name}.gateway)")

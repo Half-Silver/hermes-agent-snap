@@ -294,6 +294,16 @@ hermes_sim_export() {
     # have state there and moving it would strand their .env/config.yaml.
     export HERMES_HOME="$SNAP_COMMON"
     export HERMES_WEB_DIST="$SNAP/hermes_cli/web_dist"
+    # Opt-in backends (providers, search, TTS, memory, extra platforms) are
+    # NOT in [all]: tools/lazy_deps.py pip-installs them on first use. $SNAP is
+    # read-only squashfs, so a venv-scoped install fails and the backend
+    # reports its library missing. Mirror the Docker image: seal the bundled
+    # site-packages and redirect lazy installs to a durable dir under
+    # $SNAP_COMMON, which lazy_deps appends to the END of sys.path (it can add
+    # modules but never shadow the ones the snap ships). It survives refreshes;
+    # lazy_deps re-stamps it if the bundled Python's ABI changes.
+    export HERMES_DISABLE_LAZY_INSTALLS=1
+    export HERMES_LAZY_INSTALL_TARGET="$SNAP_COMMON/lazy-packages"
     # The dashboard's Chat tab runs the Ink/React TUI over a PTY. Point it at
     # the prebuilt bundle staged by the web-frontend part; without this hermes
     # hunts for a ui-tui/ source checkout that a packaged build never ships and

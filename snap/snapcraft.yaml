@@ -99,7 +99,10 @@ apps:
   gateway:
     command: bin/hermes-wrapper gateway-service
     daemon: simple
-    install-mode: disable
+    # Enabled from install: the gateway also hosts the cron scheduler, so it
+    # must run (and come back after a reboot) even before any messaging token
+    # is configured. Pin it off with `gateway-service=disabled`.
+    install-mode: enable
     # The wrapper propagates the gateway's exit status, so a watchdog/restart
     # exit (75) is a failure snapd restarts. The delay keeps a fatal config
     # error from hot-looping.
@@ -174,7 +177,12 @@ parts:
     build-environment:
       - HERMES_NIX_BUILD: "1"
     python-packages:
-      - .[all]
+      # [messaging] = Telegram/Discord/Slack. Upstream dropped it from [all]
+      # (2026-05-12) in favour of lazy-installing on first use, but the
+      # configure hook exposes those tokens as snap config, so the gateway
+      # must find the libraries already bundled -- never depend on a runtime
+      # pip install for a platform we advertise.
+      - .[all,messaging]
       # uv/uvx are what the agent reaches for to install Python packages and
       # run one-off tools mid-session (6 call sites in tools/). Shipping the
       # PyPI wheel puts both binaries in $SNAP/bin without a separate part.
