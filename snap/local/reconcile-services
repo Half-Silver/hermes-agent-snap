@@ -19,7 +19,7 @@
 # Operator override (snap config key `gateway-service`):
 #   enabled  → gateway always on
 #   disabled → gateway always off
-#   auto     → on iff a messaging token is configured  (the default)
+#   auto     → on iff a messaging token OR the API server is configured (default)
 # ─────────────────────────────────────────────────────────────────────────────
 set -u
 
@@ -43,9 +43,19 @@ svc_active() {
 # --- Desired gateway state ---------------------------------------------------
 # Default: governed by whether any messaging platform token is configured.
 gateway_wanted=0
+gateway_reason=""
 for k in TELEGRAM_BOT_TOKEN DISCORD_BOT_TOKEN SLACK_BOT_TOKEN; do
-    if has_env "$k"; then gateway_wanted=1; fi
+    if has_env "$k"; then gateway_wanted=1; gateway_reason="messaging platform"; fi
 done
+
+# The OpenAI-compatible API server is hosted BY the gateway process, so an
+# enabled API server needs the gateway running even with no messaging platform
+# configured. Without this, setting API_SERVER_ENABLED from the web UI would
+# silently do nothing: the endpoint only exists while the gateway is up.
+if grep -Eqi '^API_SERVER_ENABLED=(1|true|yes|on)$' "$ENV_FILE" 2>/dev/null; then
+    gateway_wanted=1
+    gateway_reason="${gateway_reason:+$gateway_reason + }API server"
+fi
 
 # Operator override wins over token detection.
 gw_pref="$(snapctl get gateway-service 2>/dev/null || true)"
@@ -61,12 +71,12 @@ if [ "$gateway_wanted" = "1" ]; then
         log "gateway active — restarting to load current config"
         snapctl restart "$SNAP_NAME.gateway" || log "WARN: restart failed"
     else
-        log "starting gateway (messaging platform configured)"
+        log "starting gateway (${gateway_reason:-configured})"
         snapctl start --enable "$SNAP_NAME.gateway" || log "WARN: start failed"
     fi
 else
     if svc_active gateway; then
-        log "no messaging platform configured — stopping gateway"
+        log "no messaging platform and no API server — stopping gateway"
         snapctl stop --disable "$SNAP_NAME.gateway" || log "WARN: stop failed"
     fi
 fi

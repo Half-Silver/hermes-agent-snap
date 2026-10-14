@@ -1,8 +1,13 @@
 #!/bin/sh -e
 # snap/hooks/configure — bridges snap set to .env and config.yaml
 
-export HERMES_HOME="$SNAP_COMMON"
-export PATH="$SNAP/bin:$SNAP/usr/bin:$PATH"
+# The same simulated system the daemons run in — so `hermes config set` below
+# writes with the agent's own HOME/PATH/git identity rather than systemd's
+# bare root environment, and a changed workspace-dir is materialised here.
+# shellcheck source=snap/local/hermes-env
+. "$SNAP/bin/hermes-env"
+hermes_sim_bootstrap
+hermes_sim_export
 
 # 1. Ensure files exist and are world-readable
 mkdir -p "$SNAP_COMMON"
@@ -51,10 +56,106 @@ update_env "DISCORD_ALLOWED_USERS"  "discord-allowed-users"
 update_env "SLACK_BOT_TOKEN"        "slack-bot-token"
 update_env "SLACK_APP_TOKEN"        "slack-app-token"
 
+# --- OpenAI-compatible API server (.env) ---
+# Not a separate process: the API server runs INSIDE the gateway and listens on
+# API_SERVER_PORT (default 8642). So enabling it also has to bring the gateway
+# up — reconcile-services treats an enabled API server as a reason to run the
+# gateway, exactly like a messaging token. A key is mandatory; the gateway
+# refuses to expose the endpoint on API_SERVER_ENABLED alone.
+update_env "API_SERVER_ENABLED"      "api-server-enabled"
+
+# The gateway REFUSES TO START AT ALL if the API server is enabled with a weak
+# key — it exits with "API_SERVER_KEY is a placeholder or too short (<16
+# chars)", because this endpoint dispatches terminal-capable agent work and a
+# guessable key is remote code execution. Since the gateway also hosts the
+# messaging platforms, one weak key takes the whole gateway down. Observed in
+# 0.17.0. So: generate a strong key when the operator enables the API server
+# without one, and refuse to persist a short one.
+API_ENABLED=$(snapctl get api-server-enabled 2>/dev/null || true)
+API_KEY=$(snapctl get api-server-key 2>/dev/null || true)
+case "$(printf '%s' "$API_ENABLED" | tr 'A-Z' 'a-z')" in
+    1|true|yes|on)
+        if [ -n "$API_KEY" ] && [ "${#API_KEY}" -lt 16 ]; then
+            echo "warning: api-server-key is shorter than 16 chars — the gateway" >&2
+            echo "         would refuse to start. Generating a strong key instead." >&2
+            API_KEY=""
+        fi
+        if [ -z "$API_KEY" ]; then
+            API_KEY=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+            snapctl set api-server-key="$API_KEY" 2>/dev/null || true
+            echo "generated a strong api-server-key — read it back with:" >&2
+            echo "  snap get all-dev-hermesagent api-server-key" >&2
+        fi
+        ;;
+esac
+update_env "API_SERVER_KEY"          "api-server-key"
+update_env "API_SERVER_HOST"         "api-server-host"
+update_env "API_SERVER_PORT"         "api-server-port"
+update_env "API_SERVER_MODEL_NAME"   "api-server-model-name"
+update_env "API_SERVER_CORS_ORIGINS" "api-server-cors-origins"
+
 # --- Tools (.env) ---
 update_env "EXA_API_KEY"            "exa-api-key"
 update_env "TAVILY_API_KEY"         "tavily-api-key"
 update_env "FIRECRAWL_API_KEY"      "firecrawl-api-key"
+
+# --- Dashboard auth (basic username/password) ---
+# A non-loopback dashboard bind ALWAYS requires an auth provider (the
+# June-2026 hardening; --insecure is a no-op). Configure one here and the
+# dashboard service binds 0.0.0.0; leave it unset and it stays on loopback.
+#
+#   snap set <snap> dashboard-username=admin dashboard-password=<password>
+#
+# The plaintext password is hashed with the bundled scrypt helper and then
+# dropped from snap config — only the hash is persisted (.env is 0644).
+DASH_USER=$(snapctl get dashboard-username 2>/dev/null || true)
+DASH_PW=$(snapctl get dashboard-password 2>/dev/null || true)
+DASH_PW_HASH=$(snapctl get dashboard-password-hash 2>/dev/null || true)
+DASH_SECRET=$(snapctl get dashboard-session-secret 2>/dev/null || true)
+
+write_env_kv() {
+    key="$1"
+    val="$2"
+    sed -i "/^${key}=/d" "$ENV_FILE"
+    if [ -n "$val" ]; then
+        echo "${key}=${val}" >> "$ENV_FILE"
+    fi
+}
+
+if [ -n "$DASH_PW" ]; then
+    # Hash on stdin so the plaintext never appears in the process table.
+    NEW_HASH=$(printf '%s' "$DASH_PW" | "$SNAP/bin/python3" -c 'import sys
+from plugins.dashboard_auth.basic import hash_password
+print(hash_password(sys.stdin.read()))' 2>/dev/null || true)
+    if [ -n "$NEW_HASH" ]; then
+        DASH_PW_HASH="$NEW_HASH"
+        snapctl set dashboard-password-hash="$NEW_HASH" 2>/dev/null || true
+        snapctl unset dashboard-password 2>/dev/null || true
+    else
+        echo "warning: could not hash dashboard-password — dashboard auth unchanged" >&2
+    fi
+fi
+
+if [ -n "$DASH_USER" ] && [ -n "$DASH_PW_HASH" ] && [ -z "$DASH_SECRET" ]; then
+    # Stable token-signing key so logins survive a dashboard restart.
+    DASH_SECRET=$(head -c 32 /dev/urandom | base64 | tr -d '\n=' | tr '+/' '-_')
+    snapctl set dashboard-session-secret="$DASH_SECRET" 2>/dev/null || true
+fi
+
+write_env_kv "HERMES_DASHBOARD_BASIC_AUTH_USERNAME"      "$DASH_USER"
+write_env_kv "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH" "$DASH_PW_HASH"
+write_env_kv "HERMES_DASHBOARD_BASIC_AUTH_SECRET"        "$DASH_SECRET"
+
+# --- Simulated-system identity ---
+# git aborts a commit with no user.name/user.email, which is a dead end for an
+# agent asked to save its work. hermes-env seeds a placeholder identity on
+# first install; these keys let an operator claim the commits properly.
+# `git config --global` writes $GIT_CONFIG_GLOBAL, already pointed at the
+# simulated home by hermes-env.
+GIT_NAME=$(snapctl get git-user-name 2>/dev/null || true)
+GIT_EMAIL=$(snapctl get git-user-email 2>/dev/null || true)
+[ -n "$GIT_NAME" ]  && "$SNAP/usr/bin/git" config --global user.name  "$GIT_NAME"  2>/dev/null || true
+[ -n "$GIT_EMAIL" ] && "$SNAP/usr/bin/git" config --global user.email "$GIT_EMAIL" 2>/dev/null || true
 
 # --- Settings (config.yaml) ---
 update_config "model"            "model"
@@ -87,11 +188,33 @@ handle_service "gateway-service"        "gateway"
 handle_service "dashboard-service"      "dashboard"
 handle_service "config-watcher-service" "config-watcher"
 
-# CT Engine
-CT_URL=$(snapctl get ct-callback-url)
-if [ -n "$CT_URL" ]; then
-    snapctl start --enable all-dev-hermesagent.ct-engine
-    snapctl restart all-dev-hermesagent.ct-engine
+# Re-read dashboard credentials / bind host without a manual restart.
+# Only touches an already-running dashboard, so this never starts a service
+# the operator deliberately disabled.
+if snapctl services all-dev-hermesagent.dashboard 2>/dev/null \
+    | awk 'NR>1 && $3 == "active" { found = 1 } END { exit !found }'; then
+    snapctl restart all-dev-hermesagent.dashboard 2>/dev/null || true
+fi
+
+# --- Workspace relocation ---
+# HERMES_CWD / TERMINAL_CWD / the dashboard's file root are read at process
+# start, so a changed workspace-dir only takes effect on restart. Compare
+# against the last applied value and restart just the daemons that are already
+# running — restarting unconditionally would bounce every service on every
+# unrelated `snap set`.
+WS_STATE="$SNAP_COMMON/.workspace.state"
+WS_LAST=""
+[ -f "$WS_STATE" ] && WS_LAST=$(cat "$WS_STATE" 2>/dev/null || true)
+if [ "$HERMES_SIM_WORKSPACE" != "$WS_LAST" ]; then
+    printf '%s' "$HERMES_SIM_WORKSPACE" > "$WS_STATE" 2>/dev/null || true
+    if [ -n "$WS_LAST" ]; then
+        echo "workspace moved to $HERMES_SIM_WORKSPACE — restarting active services"
+        for svc in agent acp gateway dashboard; do
+            snapctl services "all-dev-hermesagent.$svc" 2>/dev/null \
+                | awk 'NR>1 && $3 == "active" { found = 1 } END { exit !found }' \
+                && snapctl restart "all-dev-hermesagent.$svc" 2>/dev/null || true
+        done
+    fi
 fi
 
 # --- Reconcile services to the freshly-written config ---

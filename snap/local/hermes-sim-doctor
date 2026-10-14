@@ -1,0 +1,151 @@
+#!/bin/bash
+# ─────────────────────────────────────────────────────────────────────────────
+# snap/local/hermes-sim-doctor — does the simulated system actually work?
+#
+#   sudo all-dev-hermesagent.sim-doctor
+#
+# `hermes doctor` checks the agent's own health (config, DBs, providers). This
+# checks the layer underneath it: whether strict confinement is successfully
+# pretending to be an ordinary Linux box. Every check is what a tool actually
+# does — we don't test that gcc is on PATH, we compile and run a binary; we
+# don't test that git exists, we make a commit.
+#
+# Exits non-zero if anything essential failed, so it can gate a deployment.
+# ─────────────────────────────────────────────────────────────────────────────
+set -u
+
+# shellcheck source=snap/local/hermes-env
+. "$SNAP/bin/hermes-env"
+hermes_sim_bootstrap
+hermes_sim_export
+
+# Run from the workspace, exactly as the daemons do. Without this the check
+# inherits the caller's cwd — which under confinement may be a host directory
+# the snap cannot stat, making git fail in ways that have nothing to do with
+# the snap's own health.
+cd "$HERMES_SIM_WORKSPACE" 2>/dev/null || cd "$HOME" || true
+
+PASS=0; FAIL=0; WARN=0
+ok()   { printf '  \033[32m✓\033[0m %s\n' "$*"; PASS=$((PASS+1)); }
+bad()  { printf '  \033[31m✗\033[0m %s\n' "$*"; FAIL=$((FAIL+1)); }
+warn() { printf '  \033[33m!\033[0m %s\n' "$*"; WARN=$((WARN+1)); }
+hdr()  { printf '\n\033[1m%s\033[0m\n' "$*"; }
+
+writable() { d="$1"; [ -d "$d" ] && touch "$d/.hermes-write-probe" 2>/dev/null \
+             && rm -f "$d/.hermes-write-probe" 2>/dev/null; }
+
+hdr "Simulated filesystem"
+for pair in \
+    "HOME:$HOME" \
+    "workspace:$HERMES_SIM_WORKSPACE" \
+    "TMPDIR:$TMPDIR" \
+    "XDG_RUNTIME_DIR:$XDG_RUNTIME_DIR" \
+    "HERMES_HOME:$HERMES_HOME"
+do
+    label="${pair%%:*}"; path="${pair#*:}"
+    if writable "$path"; then ok "$label writable — $path"
+    else bad "$label NOT writable — $path"; fi
+done
+
+# The whole point of using $SNAP_COMMON: state must outlive a refresh.
+case "$HOME" in
+    "$SNAP_COMMON"/*) ok "HOME is under SNAP_COMMON (survives snap refresh)" ;;
+    *) bad "HOME is $HOME — outside SNAP_COMMON, will be wiped on refresh" ;;
+esac
+
+hdr "Layouts (absolute paths confinement must fake)"
+for p in /usr/lib/git-core /usr/include /usr/share/playwright; do
+    [ -d "$p" ] && ok "$p present" || bad "$p missing — layout did not apply"
+done
+if writable /usr/local/bin; then ok "/usr/local/bin writable (bound to SNAP_COMMON)"
+else bad "/usr/local/bin not writable — layout did not apply"; fi
+
+hdr "Tools on PATH"
+# Essential: a missing one breaks a documented Hermes capability.
+for b in bash git rg ffmpeg curl ssh jq sqlite3 node npm npx python3 uv gcc g++ make; do
+    p=$(command -v "$b" 2>/dev/null)
+    [ -n "$p" ] && ok "$(printf '%-12s' "$b") $p" || bad "$(printf '%-12s' "$b") MISSING"
+done
+# Optional: degrade gracefully rather than fail the deployment.
+for b in gh pdftotext cmake rsync tree wget less nano agent-browser; do
+    p=$(command -v "$b" 2>/dev/null)
+    [ -n "$p" ] && ok "$(printf '%-12s' "$b") $p" || warn "$(printf '%-12s' "$b") missing (optional)"
+done
+
+hdr "Functional: git"
+GITPROBE="$(mktemp -d "$TMPDIR/gitprobe.XXXXXX")"
+if git init -q "$GITPROBE" 2>/dev/null \
+   && ( cd "$GITPROBE" && echo probe > f && git add f \
+        && git -c commit.gpgsign=false commit -qm probe ) 2>/dev/null; then
+    ok "git init + commit works as $(git config --get user.name) <$(git config --get user.email)>"
+else
+    bad "git could not create a commit — check user.name/user.email and GIT_EXEC_PATH"
+fi
+rm -rf "$GITPROBE"
+
+hdr "Functional: compiler"
+CPROBE="$(mktemp -d "$TMPDIR/ccprobe.XXXXXX")"
+printf '#include <stdio.h>\nint main(void){puts("ok");return 0;}\n' > "$CPROBE/t.c"
+if gcc -o "$CPROBE/t" "$CPROBE/t.c" 2>"$CPROBE/err" && [ "$("$CPROBE/t" 2>/dev/null)" = "ok" ]; then
+    ok "gcc compiles and runs a binary ($(gcc -dumpversion 2>/dev/null))"
+else
+    bad "gcc cannot build a hello-world — native Python/Node deps will fail"
+    sed 's/^/      /' "$CPROBE/err" 2>/dev/null | head -5
+fi
+rm -rf "$CPROBE"
+
+hdr "Functional: package installs land in the simulated home"
+# `npm config get prefix` is refused by npm 10+ ("the prefix option is
+# protected"); `npm prefix -g` is the reporting command that still works.
+NPM_PREFIX=$(npm prefix -g 2>/dev/null | tail -1)
+case "$NPM_PREFIX" in
+    "$HOME"/*) ok "npm global prefix -> $NPM_PREFIX" ;;
+    *) bad "npm global prefix is ${NPM_PREFIX:-unknown} — 'npm i -g' will hit the read-only squashfs" ;;
+esac
+# NOT a getuserbase() check. That reads PYTHONUSERBASE and passes happily
+# while the capability is broken: the snap's python is itself a virtualenv,
+# and venvs refuse `pip install --user` outright ("User site-packages are not
+# visible in this virtualenv"). Test what the agent actually does instead —
+# create a project venv and install into it.
+PYPROBE="$(mktemp -d "$TMPDIR/pyprobe.XXXXXX")"
+if uv venv "$PYPROBE/.venv" >/dev/null 2>&1 \
+   && uv pip install --python "$PYPROBE/.venv/bin/python" --quiet six >/dev/null 2>&1 \
+   && "$PYPROBE/.venv/bin/python" -c "import six" >/dev/null 2>&1; then
+    ok "uv venv + install works (the agent's Python workflow)"
+else
+    bad "cannot create a working project venv — the agent cannot install Python packages"
+fi
+rm -rf "$PYPROBE"
+
+hdr "Functional: TLS"
+if [ -n "${SSL_CERT_FILE:-}" ] && [ -r "$SSL_CERT_FILE" ]; then
+    ok "CA bundle -> $SSL_CERT_FILE"
+else
+    warn "no system CA bundle found; Python falls back to certifi"
+fi
+if curl -sS --max-time 10 -o /dev/null https://api.github.com 2>/dev/null; then
+    ok "outbound HTTPS works"
+else
+    warn "outbound HTTPS failed (offline, or the network plug is disconnected)"
+fi
+
+hdr "Functional: browser"
+# Checking $PLAYWRIGHT_BROWSERS_PATH is not enough: agent-browser ignores that
+# variable and probes its own cache, so the old check passed while every launch
+# failed with "Chrome not found". Test the path the tool actually reads.
+CHROME_BIN=$(ls -d "$HOME"/.agent-browser/browsers/chrome-*/chrome 2>/dev/null | head -1)
+if [ -n "$CHROME_BIN" ] && [ -x "$CHROME_BIN" ]; then
+    ok "agent-browser can see bundled Chrome ($(basename "$(dirname "$CHROME_BIN")"))"
+else
+    bad "agent-browser cannot find Chrome — the browser tools will not launch"
+fi
+# browser-support is intentionally CLI-only: the store rejects
+# daemon + browser-support, so the daemons cannot hold it.
+if snapctl is-connected browser-support 2>/dev/null; then
+    ok "browser-support connected (browser tools available from the CLI)"
+else
+    warn "browser-support not connected — browser tools unavailable even from the CLI"
+fi
+
+printf '\n\033[1m%d passed, %d failed, %d warnings\033[0m\n' "$PASS" "$FAIL" "$WARN"
+[ "$FAIL" -eq 0 ] || exit 1

@@ -4,13 +4,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this repo is
 
-This is **`hermes-agent-snap`** — a fork of [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) (tracked as the `upstream` remote) whose added purpose is to **package Hermes Agent as a strictly-confined Snap (`all-dev-hermesagent`)** for Ubuntu Core devices, integrated with the ALL **Control Tower** via a sidecar `ct-engine`.
+This is **`hermes-agent-snap`** — a fork of [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) (tracked as the `upstream` remote) whose added purpose is to **package Hermes Agent as a strictly-confined Snap (`all-dev-hermesagent`)** for Ubuntu Core devices.
 
 So there are two hats here:
 - **Upstream Hermes development** — the Python agent itself (`run_agent.py`, `cli.py`, `tools/`, `gateway/`, …). Periodically merged from `upstream/main`.
-- **Snap/deployment packaging** — `snap/`, `plugin.yaml`, and the `SNAP-CONFIG.md` / `CONTROL-TOWER.md` / `NUC-DEPLOYMENT-LOG.md` docs. This is the fork's reason to exist and is **not** in upstream.
+- **Snap/deployment packaging** — `snap/` and the `SNAP-CONFIG.md` / `NUC-DEPLOYMENT-LOG.md` docs. This is the fork's reason to exist and is **not** in upstream.
 
-Note `pyproject.toml` is at `0.13.0` (upstream) while the snap (`snap/snapcraft.yaml`, `plugin.yaml`) is pinned to `0.12.0` — they version independently. GitHub workflows are disabled in this fork (see `.github/workflows-disabled/`); CI does not run here, so run checks locally.
+Note `pyproject.toml` tracks upstream while the snap (`snap/snapcraft.yaml`) versions independently — currently `0.16.0`. GitHub workflows are disabled in this fork (see `.github/workflows-disabled/`); CI does not run here, so run checks locally.
 
 ## Read AGENTS.md first
 
@@ -80,14 +80,36 @@ These are the highest-consequence items from AGENTS.md — read it for the rest.
 - **All tool handlers return a JSON string.**
 - When merging from `upstream`, beware stale squash-merges silently reverting fixes, and re-verify the snap layer still builds (the upstream merge won't touch `snap/`, but version/structure drift can).
 
-## Snap packaging & Control Tower (this fork's layer)
+## Snap packaging (this fork's layer)
 
 The snap is named **`all-dev-hermesagent`**, `confinement: strict`, `base: core24`. Built with snapcraft from `snap/snapcraft.yaml`.
 
-Parts: `web-frontend` (builds `web/` → `hermes_cli/web_dist`), `hermes` (Python `.[all]` + staged `git`/`ripgrep`/`ffmpeg`/`curl`), `browser-tools` (npm `agent-browser` + Playwright/Camoufox libs), `all-snap-plugin` (the `ct-engine` binary, sourced from a sibling `../all_snap_plugin` at build time — not in this repo), and `wrappers` (`snap/local/hermes-wrapper`, `plugin.yaml`).
+Parts: `web-frontend` (builds `web/` → `hermes_cli/web_dist`), `hermes` (Python `.[all]` + `uv` + the staged CLI and build toolchain — see *The simulated system* below), `browser-tools` (the **Node runtime**, `agent-browser`, Playwright/Camoufox libs), and `wrappers` (`hermes-wrapper`, `hermes-env`, `config-watcher`, `reconcile-services`, `hermes-sim-doctor`).
 
-Snap apps/daemons (all `install-mode: disable` except the `hermes` CLI): `agent`, `acp`, `dashboard` (web UI on **port 9119**), `gateway`, and `ct-engine` (Control Tower sidecar). Hooks: `snap/hooks/configure`, `snap/hooks/install`.
+`browser-tools` fetches and stages Node explicitly rather than using `plugin: npm` + `npm-include-node`. That combination is a trap: `override-build` **replaces** the plugin's build step, including the one that stages the Node runtime, so the snap shipped no `node`/`npm`/`npx` at all through 0.14.0 and every browser tool was dead. Any `npm install -g` in a part must pass `--prefix "$CRAFT_PART_INSTALL"` or it installs onto the build host instead of into the snap.
+
+Snap apps/daemons (all `install-mode: disable` except the `hermes` CLI, `config-watcher` and `sim-doctor`): `agent`, `acp`, `dashboard` (web UI on **port 9119**), `gateway`, `config-watcher`, and `sim-doctor` (environment self-check). Hooks: `configure`, `install`, plus the four CT hooks below.
+
+**There is no Control Tower integration as of 0.16.0 — the CT engine plugin is deprecated.** Removed: the bundled `ct-engine` app, the `all-snap-plugin` part, the `ct-engine-bin`/`ct-engine-ipc` content plugs, the `ct-client` hook calls, the `pre-refresh`/`post-refresh`/`remove` hooks (they existed only to call it), the `ct-*` snap config defaults, and `plugin.yaml` / `CONTROL-TOWER.md`. Dropping the part also removed this snap's build-time dependency on a sibling `../all_snap_plugin` checkout. Don't reintroduce any of it.
+
+### Two things a packaged build must ship that a checkout gets for free
+
+- **The TUI bundle.** The dashboard's Chat tab is the Ink/React TUI over a PTY. A wheel never ships `ui-tui/`, so `web-frontend` builds it and stages `hermes_cli/tui_dist/entry.js` (what `_find_bundled_tui()` probes; `scripts/build.mjs` emits one self-contained file). Miss it and Chat dies with `Chat unavailable: 1`.
+- **The API server is not a daemon.** `API_SERVER_ENABLED` runs an OpenAI-compatible endpoint (default port 8642) *inside the gateway process*. So enabling it must also start the gateway — `reconcile-services` treats it like a messaging token, and `config-watcher` fingerprints the `API_SERVER_*` keys so a web-UI change takes effect.
+
+The one deliberate patch to upstream Python is `_dispatch_via_snapctl_if_snap()` in `hermes_cli/gateway.py`: snapd owns the gateway daemon, so `hermes gateway start|stop|restart` must dispatch through `snapctl`. Without it the dashboard's gateway buttons fall through to a linger fallback advising `sudo loginctl enable-linger root` — wrong for a snap and impossible under confinement. Re-apply it after an upstream merge.
+
+### The simulated system — `snap/local/hermes-env`
+
+Hermes assumes an ordinary Linux box (it shells out to git/bash/ssh/uv/npm, writes through `~`, compiles native deps). Strict confinement provides none of that, so **`snap/local/hermes-env` manufactures one inside `$SNAP_COMMON`** and is sourced by the wrapper, every daemon, the install hook and the configure hook. It is the single definition of `HOME`, the workspace, XDG dirs, `PATH`, the TLS bundle, and the git/pip/npm/uv/compiler configuration — change it there, not in the wrapper.
+
+Two rules that are easy to get wrong:
+
+- **`HOME` must stay under `$SNAP_COMMON`.** snapd's default (`$SNAP_USER_DATA` = `/root/snap/all-dev-hermesagent/<revision>`) is revision-scoped and garbage-collected on refresh, which silently discards agent state, SSH keys, OAuth tokens and installed packages. `HERMES_HOME` stays at `$SNAP_COMMON` itself (not `$HOME`) — deployed devices already have `.env`/`config.yaml` there.
+- **Layouts cannot target `/home`, `/root`, `/tmp` or `/var/snap`.** That's why the simulated home is env-driven rather than bind-mounted. Layouts are used only for paths compiled into binaries: `/usr/lib/git-core`, `/usr/lib/gcc`, `/usr/include`, and a writable `/usr/local` → `$SNAP_COMMON/usr/local`.
+
+Anything the agent shells out to must be a `stage-package` — under confinement the host's copies are invisible. Grep for new `shutil.which("…")` call sites after an upstream merge. `sudo all-dev-hermesagent.sim-doctor` verifies the whole layer functionally (compiles a binary, makes a git commit, checks the layout mounts) and exits non-zero on failure.
 
 **Configuration is done with `snap set all-dev-hermesagent <key>=<value>`** — the `configure` hook routes each key to either `/var/snap/all-dev-hermesagent/common/.env` (API keys/tokens) or `.../config.yaml` (settings). The key→destination mapping is documented in `SNAP-CONFIG.md`. Service toggles: `dashboard-service` / `gateway-service` / `agent-service` / `acp-service` = `enabled`|`disabled`.
 
-`plugin.yaml` is the Control Tower manifest consumed by `ct-engine` in **sidecar mode**: it declares the configurable keys (provider keys, model, service toggles, log-level, personality) and reports the dashboard URL back to Control Tower via `ct-callback-url` / `ct-node-id` / `ct-deployment-id`. See `CONTROL-TOWER.md` for the integration flow and `NUC-DEPLOYMENT-LOG.md` for the exact deploy/connect/verify command sequence used on the target device (Basil-nuc).
+See `NUC-DEPLOYMENT-LOG.md` for the deploy/connect/verify command sequence used on the target device (Basil-nuc).

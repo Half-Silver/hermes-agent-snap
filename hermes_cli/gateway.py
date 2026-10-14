@@ -1934,6 +1934,45 @@ def _container_systemd_operational() -> bool:
     return False
 
 
+def _dispatch_via_snapctl_if_snap(action: str) -> bool:
+    """Drive the gateway through snapctl when running inside a snap.
+
+    In the strictly-confined snap the gateway is a *snapd*-managed daemon
+    (``snap.<name>.gateway.service``), not a hermes-owned systemd unit, and
+    ``systemctl`` is blocked by the sandbox. None of the systemd / launchd /
+    s6 / Windows branches match, so ``hermes gateway restart`` fell through to
+    the linger fallback and printed advice that is both wrong for a snap and
+    impossible to follow inside one (``sudo loginctl enable-linger root``) —
+    which left the dashboard's "Restart Gateway" button permanently broken on
+    a device with no terminal access.
+
+    ``snapctl`` is always present inside a snap and is the correct control
+    surface. Returns True when the action was dispatched.
+    """
+    snap_name = os.environ.get("SNAP_NAME")
+    if not snap_name or not os.environ.get("SNAP"):
+        return False
+    # Never dispatch from inside the gateway process itself: snapctl would
+    # block waiting for the very process issuing the call to exit. The
+    # dashboard's spawned action already drops _HERMES_GATEWAY, so its
+    # restart child takes this path; an in-band restart does not.
+    if os.environ.get("_HERMES_GATEWAY"):
+        return False
+    snapctl = shutil.which("snapctl") or "/usr/bin/snapctl"
+    if not os.path.exists(snapctl):
+        return False
+    try:
+        subprocess.run(
+            [snapctl, action, f"{snap_name}.gateway"],
+            check=True,
+            timeout=120,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+        return False
+    print(f"\u2713 Gateway {action} dispatched via snapctl ({snap_name}.gateway)")
+    return True
+
+
 def supports_systemd_services() -> bool:
     if not is_linux() or is_termux():
         return False
@@ -7671,6 +7710,10 @@ def _gateway_command_inner(args):
         if not start_all and _dispatch_via_service_manager_if_s6("start"):
             return
 
+        # Snap: snapd owns the gateway daemon (see the restart path).
+        if _dispatch_via_snapctl_if_snap("start"):
+            return
+
         if start_all:
             # Kill all stale gateway processes across all profiles before starting
             killed = kill_gateway_processes(all_profiles=True)
@@ -7751,6 +7794,10 @@ def _gateway_command_inner(args):
         if stop_all and _dispatch_all_via_service_manager_if_s6("stop"):
             return
         if not stop_all and _dispatch_via_service_manager_if_s6("stop"):
+            return
+
+        # Snap: snapd owns the gateway daemon (see the restart path).
+        if _dispatch_via_snapctl_if_snap("stop"):
             return
 
         if stop_all:
@@ -7848,6 +7895,11 @@ def _gateway_command_inner(args):
         if restart_all and _dispatch_all_via_service_manager_if_s6("restart"):
             return
         if not restart_all and _dispatch_via_service_manager_if_s6("restart"):
+            return
+
+        # Snap: snapd owns the gateway daemon. Must precede the systemd/linger
+        # branches below, which cannot work under confinement.
+        if _dispatch_via_snapctl_if_snap("restart"):
             return
 
         if restart_all:

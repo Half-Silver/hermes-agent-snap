@@ -1,57 +1,26 @@
-# Control Tower Integration — all-dev-hermesagent
+# Control Tower Deployment — all-dev-hermesagent
 
-This snap uses the **ALL Universal Snap Engine (`ct-engine`)** for seamless Control Tower integration. All app-specific behavior is defined in the `plugin.yaml` manifest.
+**There is no CT engine in this snap.** The plugin is deprecated and was removed
+in 0.16.0 — no `ct-engine` daemon, no content plugs, no `ct-client` hooks, and
+the `ct-callback-url` / `ct-node-id` / `ct-deployment-id` / `ct-snap-name` keys
+**do nothing**. Do not send them; they are silently ignored.
 
-## 🏗️ Architecture
+Control Tower still deploys and configures this snap normally — install/refresh,
+`snap set`, interface connections, service actions. What it no longer gets is
+callbacks (`message_initial`, `app_started`, `update_complete`, …). Deployment
+success is observed from snapd state, not from an agent callback.
 
-```text
-all-dev-hermesagent:
-├── ct-engine          ← universal integration engine
-├── plugin.yaml        ← Hermes-specific manifest (defines the UI & config)
-└── hermes (binary)    ← the actual AI agent
-```
+Verify any deployment with `sudo all-dev-hermesagent.sim-doctor` — it exits
+non-zero if the environment is broken.
 
-## 📄 The Manifest (`plugin.yaml`)
-
-This is the core definition used by the `ct-engine` to bridge the snap to the Control Tower.
-
-```yaml
-app:
-  name: "all-dev-hermesagent"
-  version: "0.12.0"
-
-config:
-  # --- Provider Keys ---
-  openrouter-api-key: { required: false, type: "string" }
-  openai-api-key: { required: false, type: "string" }
-  anthropic-api-key: { required: false, type: "string" }
-  
-  # --- Settings ---
-  model: { required: false, type: "string", default: "gpt-4o" }
-  log-level: { required: false, type: "string", default: "info" }
-
-output:
-  mode: "logs"
-  interval: 0  # Sidecar mode (reports status on startup)
-  initial_event: "message_initial"
-```
-
-## 📡 How it works
-
-1. **Deployment**: Control Tower sends a `snap set` command to the node.
-2. **Configuration**: The snap's `configure` hook updates the internal `.env`.
-3. **Execution**: The `ct-engine` starts, reads `plugin.yaml`, and loads the current config via `snapctl`.
-4. **Reporting**: The engine sends a `message_initial` callback to the Control Tower with the Dashboard URL (`http://<ip>:9119`).
-
-## 📋 Configuration Template (CT Deployment Payload)
-
-Use this JSON structure for the deployment request from the Control Tower.
+## Deployment payload
 
 ```json
 {
   "snaps": [
     {
       "name": "all-dev-hermesagent",
+      "channel": "latest/stable",
       "refresh": true
     }
   ],
@@ -59,15 +28,97 @@ Use this JSON structure for the deployment request from the Control Tower.
     {
       "snap": "all-dev-hermesagent",
       "settings": {
-        "model": "gpt-4o",
-        "openai-api-key": "<OPENAI_API_KEY>",
         "openrouter-api-key": "<OPENROUTER_API_KEY>",
-        "ct-node-id": "<ALL_APP_NODE_ID>",
-        "ct-callback-url": "<ALL_APP_CALLBACK_URL>",
-        "ct-deployment-id": "<ALL_APP_DEPLOYMENT_ID>"
+        "model": "openrouter/deepseek/deepseek-r1",
+
+        "dashboard-service": "enabled",
+        "dashboard-username": "admin",
+        "dashboard-password": "<STRONG_PASSWORD>",
+
+        "config-watcher-service": "enabled",
+        "gateway-service": "auto",
+        "agent-service": "disabled",
+        "acp-service": "disabled",
+
+        "log-level": "info",
+        "git-user-name": "Hermes Agent",
+        "git-user-email": "hermes@<node>.local"
       }
     }
-  ]
+  ],
+  "interface_connections": [
+    { "plug": "all-dev-hermesagent:browser-support",  "slot": ":browser-support",  "action": "connect" },
+    { "plug": "all-dev-hermesagent:opengl",           "slot": ":opengl",           "action": "connect" },
+    { "plug": "all-dev-hermesagent:removable-media",  "slot": ":removable-media",  "action": "connect" },
+    { "plug": "all-dev-hermesagent:ssh-keys",         "slot": ":ssh-keys",         "action": "connect" }
+  ],
+  "post_service_actions": []
 }
 ```
 
+`network` and `network-bind` auto-connect; the four above are manual-connect
+interfaces. On a store install they were observed to auto-connect too, but
+declaring them is harmless and makes the deployment explicit.
+
+## Every key that actually exists
+
+Anything not in this list is ignored. Verified against the shipped 0.18.0
+`configure` hook, not from documentation.
+
+### LLM providers → `.env`
+`openai-api-key` · `openai-base-url` · `openrouter-api-key` ·
+`anthropic-api-key` · `gemini-api-key` · `deepseek-api-key` · `xai-api-key`
+
+### Tool providers → `.env`
+`exa-api-key` · `tavily-api-key` · `firecrawl-api-key`
+
+### Messaging → `.env`
+`telegram-bot-token` · `telegram-allowed-users` · `discord-bot-token` ·
+`discord-allowed-users` · `slack-bot-token` · `slack-app-token`
+
+Setting any messaging token brings the gateway up automatically when
+`gateway-service=auto`; removing all of them takes it down.
+
+### Web dashboard (port 9119)
+`dashboard-username` · `dashboard-password` · `dashboard-password-hash` ·
+`dashboard-session-secret` · `dashboard-host`
+
+The dashboard binds **loopback only** until a username+password exists — a
+non-loopback bind always requires an auth provider. The plaintext password is
+scrypt-hashed by the configure hook and dropped from snap config immediately;
+only the hash persists.
+
+### OpenAI-compatible API server (port 8642)
+`api-server-enabled` · `api-server-key` · `api-server-host` ·
+`api-server-port` · `api-server-model-name` · `api-server-cors-origins`
+
+Hosted **inside the gateway process**, so enabling it also starts the gateway
+even with no messaging platform configured.
+
+⚠️ **The key must be ≥16 chars and not a placeholder.** A weak key makes the
+gateway refuse to start *entirely* — taking the messaging platforms down with
+it — because the endpoint dispatches terminal-capable agent work. The configure
+hook generates a strong 64-char key if you enable the API server without one.
+`api-server-host` defaults to **0.0.0.0**; set `127.0.0.1` to keep it local.
+
+### Model & settings → `config.yaml`
+`model` · `model-provider` · `model-name` · `log-level`
+
+### Simulated system
+`workspace-dir` — where the agent works (default
+`/var/snap/all-dev-hermesagent/common/home/workspace`)
+`git-user-name` · `git-user-email` — identity on commits the agent makes
+
+### Service control
+`dashboard-service` · `gateway-service` · `agent-service` · `acp-service` ·
+`config-watcher-service` — each `enabled` | `disabled`.
+`gateway-service` also accepts **`auto`** (the default): the gateway runs iff a
+messaging token *or* the API server is configured.
+
+## Keys that do NOT exist
+
+Sending these has no effect. `ct-callback-url`, `ct-node-id`,
+`ct-deployment-id`, `ct-snap-name` (CT engine removed in 0.16.0);
+`ollama-base-url`, `browserbase-api-key`, `browserbase-project-id`,
+`personality` (documented historically, never implemented in the configure
+hook).

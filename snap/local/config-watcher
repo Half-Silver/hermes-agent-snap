@@ -33,11 +33,13 @@ log() { echo "[config-watcher] $*"; }
 # Clean exit on `snap stop` (SIGTERM) so the daemon doesn't show as failed.
 trap 'log "stopping"; exit 0' TERM INT
 
-# Fingerprint only the config that affects which platforms the gateway connects.
+# Fingerprint the config that affects what the gateway hosts: which messaging
+# platforms it connects, and whether it exposes the OpenAI-compatible API
+# server (which lives inside the gateway process).
 # Adding/changing/removing any of these triggers a reconcile; provider keys do not.
 fingerprint() {
     {
-        grep -E '^(TELEGRAM_BOT_TOKEN|TELEGRAM_ALLOWED_USERS|DISCORD_BOT_TOKEN|DISCORD_ALLOWED_USERS|SLACK_BOT_TOKEN|SLACK_APP_TOKEN)=' "$ENV_FILE" 2>/dev/null | sort
+        grep -E '^(TELEGRAM_BOT_TOKEN|TELEGRAM_ALLOWED_USERS|DISCORD_BOT_TOKEN|DISCORD_ALLOWED_USERS|SLACK_BOT_TOKEN|SLACK_APP_TOKEN|API_SERVER_ENABLED|API_SERVER_KEY|API_SERVER_HOST|API_SERVER_PORT|API_SERVER_MODEL_NAME|API_SERVER_CORS_ORIGINS)=' "$ENV_FILE" 2>/dev/null | sort
     } | md5sum | awk '{print $1}'
 }
 

@@ -26,14 +26,12 @@ sudo snap set all-dev-hermesagent gateway-service=enabled
 sudo snap set all-dev-hermesagent dashboard-service=enabled
 ```
 
-## 4. Control Tower (CT) Integration
-The snap was bridged to the Control Tower mock server (192.168.1.6) for status reporting:
-```bash
-sudo snap set all-dev-hermesagent ct-callback-url=http://192.168.1.6:8080/callback
-sudo snap set all-dev-hermesagent ct-deployment-id=deploy-001
-sudo snap set all-dev-hermesagent ct-node-id=node-001
-sudo snap set all-dev-hermesagent ct-snap-name=all-dev-hermesagent
-```
+## 4. Control Tower (CT) Integration — REMOVED
+This step applied to 0.12.0 only. The CT engine plugin is deprecated, and all
+CT integration was stripped from the snap in **0.16.0**: the `ct-engine` app,
+the content plugs, the `ct-client` hooks and the `ct-*` config keys are gone.
+The `snap set ct-*` commands this step used to list are gone; setting those
+keys now has no effect.
 
 ## 5. Final Verification
 The services were restarted to apply all configuration changes:
@@ -55,5 +53,9 @@ snap connections all-dev-hermesagent
 ```
 
 ---
-**Status**: DEPLOYED & VERIFIED
+**Status**: DEPLOYED & VERIFIED (0.12.0)
 **Environment**: Basil-nuc (Ubuntu Core / amd64)
+
+> Since 0.16.0 the interface list has changed: `browser-support` and `opengl`
+> are needed for the browser tools, and there are no CT content interfaces.
+> Verify a deployment with `sudo all-dev-hermesagent.sim-doctor`.

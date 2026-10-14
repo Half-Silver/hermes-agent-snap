@@ -14,6 +14,14 @@ touch "$SNAP_COMMON/config.yaml"
 chmod 644 "$SNAP_COMMON/.env"
 chmod 644 "$SNAP_COMMON/config.yaml"
 
+# Build the simulated system ($HOME, workspace, XDG dirs, /usr/local target,
+# seeded .gitconfig) now rather than on first daemon start, so the tree exists
+# before the layout mounts reference it and `snap set workspace-dir=…` has
+# something to point at.
+# shellcheck source=snap/local/hermes-env
+. "$SNAP/bin/hermes-env"
+hermes_sim_bootstrap
+
 # Set default snap configuration keys
 snapctl set agent-service="disabled"
 snapctl set acp-service="disabled"
@@ -29,12 +37,14 @@ snapctl set gateway-service="auto"
 snapctl set config-watcher-service="enabled"
 snapctl set model="gpt-4o"
 snapctl set log-level="info"
-
-# CT integration defaults (empty until configured by Control Tower)
-snapctl set ct-callback-url=""
-snapctl set ct-snap-name=""
-snapctl set ct-node-id=""
-snapctl set ct-deployment-id=""
+# Where the agent does its work. Empty means "$SNAP_COMMON/home/workspace";
+# set it to relocate (e.g. onto removable-media) without touching the rest of
+# the simulated home.
+snapctl set workspace-dir=""
+# OpenAI-compatible API server (hosted by the gateway, port 8642 by default).
+# Off until an operator sets a key — the gateway refuses to expose the endpoint
+# without one, and enabling it also brings the gateway up.
+snapctl set api-server-enabled="false"
 
 echo "Hermes installed successfully."
 echo ""

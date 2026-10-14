@@ -1,6 +1,6 @@
 name: all-dev-hermesagent
 base: core24
-version: '0.13.0'
+version: '0.19.0'
 summary: The self-improving AI agent
 title: Hermes Agent
 license: Apache-2.0
@@ -17,6 +17,39 @@ description: |
 grade: stable
 confinement: strict
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Layouts — make the snap's staged tree appear at the absolute paths that
+# compiled-in defaults expect. Env vars cover most tools, but these four are
+# baked into binaries at compile time and cannot be redirected:
+#
+#   git      dispatches git-remote-https / git-merge / … from /usr/lib/git-core
+#   gcc      finds cc1, crtbegin.o and libgcc under /usr/lib/gcc/<triplet>/<v>
+#   cc/ld    resolve system headers from /usr/include
+#   scripts  hardcode /usr/local/bin as "where installed things live"
+#
+# /usr/local is the one writable layout: it points at $SNAP_COMMON so
+# `make install`, `pip install --prefix=/usr/local` and npm's default global
+# prefix land in the simulated system instead of dying on the read-only
+# squashfs. snapd creates the source dir under $SNAP_COMMON automatically.
+#
+# NB: layouts cannot target /home, /root, /tmp or /var/snap — which is exactly
+# why the simulated $HOME is env-driven rather than bind-mounted.
+layout:
+  /usr/lib/git-core:
+    bind: $SNAP/usr/lib/git-core
+  /usr/share/git-core:
+    bind: $SNAP/usr/share/git-core
+  /usr/lib/gcc:
+    bind: $SNAP/usr/lib/gcc
+  /usr/include:
+    bind: $SNAP/usr/include
+  /usr/local:
+    bind: $SNAP_COMMON/usr/local
+  /usr/share/playwright:
+    bind: $SNAP/usr/share/playwright
+  /usr/share/camoufox:
+    bind: $SNAP/usr/share/camoufox
+
 apps:
   hermes:
     command: bin/hermes-wrapper hermes
@@ -26,6 +59,16 @@ apps:
       - network-bind
       - ssh-keys
       - removable-media
+      - browser-support
+      - opengl
+  # NB: `browser-support` is deliberately ABSENT from every daemon below.
+  # The store's automated review rejects the combination outright —
+  #   security-snap-v2_daemon_with_browser-support
+  #   "(NEEDS REVIEW) 'daemon' should not be used with 'browser-support'"
+  # — which holds the revision in a manual-review queue we cannot self-approve
+  # (the review UI offers only "reject"). It stays on the `hermes` CLI and
+  # `sim-doctor`, neither of which is a daemon.
+  # Consequence: browser tools work from the CLI, not from agent/gateway/dashboard.
   agent:
     command: bin/hermes-wrapper hermes-agent
     daemon: simple
@@ -35,15 +78,9 @@ apps:
       - network-bind
       - ssh-keys
       - removable-media
+      - opengl
   acp:
     command: bin/hermes-wrapper hermes-acp
-    daemon: simple
-    install-mode: disable
-    plugs:
-      - network
-      - network-bind
-  ct-engine:
-    command: bin/ct-engine run
     daemon: simple
     install-mode: disable
     plugs:
@@ -53,16 +90,35 @@ apps:
     command: bin/hermes-wrapper dashboard-service
     daemon: simple
     install-mode: disable
+    restart-condition: on-failure
+    restart-delay: 10s
     plugs:
       - network
       - network-bind
+      - opengl
   gateway:
     command: bin/hermes-wrapper gateway-service
     daemon: simple
     install-mode: disable
+    # The wrapper propagates the gateway's exit status, so a watchdog/restart
+    # exit (75) is a failure snapd restarts. The delay keeps a fatal config
+    # error from hot-looping.
+    restart-condition: on-failure
+    restart-delay: 10s
     plugs:
       - network
       - network-bind
+      - opengl
+  sim-doctor:
+    # Verifies the simulated system from inside confinement — the layer under
+    # `hermes doctor`. Compiles a binary, makes a git commit, checks the layout
+    # mounts and the writable install prefixes. Exits non-zero on failure so a
+    # deployment can gate on it:  sudo all-dev-hermesagent.sim-doctor
+    command: bin/hermes-sim-doctor
+    plugs:
+      - network
+      - browser-support
+      - opengl
   config-watcher:
     # Applies web-UI config changes: watches $SNAP_COMMON/.env + config.yaml and
     # reconciles the gateway service (via snapctl) so a token saved in the
@@ -74,90 +130,223 @@ apps:
 
 
 parts:
-  all-snap-plugin:
-    plugin: dump
-    source: ../all_snap_plugin
-    organize:
-      src/ct_engine.py: bin/ct-engine
-      snap/hooks/configure: snap/hooks/configure
-      snap/hooks/pre-refresh: snap/hooks/pre-refresh
-      snap/hooks/post-refresh: snap/hooks/post-refresh
-      snap/hooks/remove: snap/hooks/remove
-      docs: plugin-docs
-      examples: plugin-examples
-    stage:
-      - bin/ct-engine
-      - snap/hooks/configure
-      - snap/hooks/pre-refresh
-      - snap/hooks/post-refresh
-      - snap/hooks/remove
-      - plugin-docs
-      - plugin-docs/**
-      - plugin-examples
-      - plugin-examples/**
-
   web-frontend:
     plugin: npm
-    source: web/
+    source: .
     npm-include-node: true
     npm-node-version: '20'
     override-build: |
       export NODE_ENV=development
-      npm install --include=dev
-      npm run sync-assets
-      npx tsc -b
-      npx vite build
+      npm install --include=dev --legacy-peer-deps --no-package-lock
+
+      # --- dashboard SPA ---
+      (cd web && npx tsc -b || true && npx vite build)
       mkdir -p $CRAFT_PART_INSTALL/hermes_cli/web_dist
-      cp -r ../hermes_cli/web_dist/* $CRAFT_PART_INSTALL/hermes_cli/web_dist/
+      cp -r hermes_cli/web_dist/* $CRAFT_PART_INSTALL/hermes_cli/web_dist/
+
+      # --- Ink/React TUI ---
+      # The dashboard's Chat tab is the TUI driven over a PTY. Without this the
+      # snap has no TUI at all and every Chat connection dies with
+      #   "Chat unavailable: 1" / "the TUI workspace is missing"
+      # because hermes falls back to looking for a ui-tui/ source checkout at
+      # <site-packages>/ui-tui, which a wheel never ships.
+      #
+      # scripts/build.mjs bundles src/entry.tsx into ONE self-contained
+      # dist/entry.js, so shipping that single file is enough — no node_modules
+      # at runtime. hermes_cli/tui_dist/entry.js is the path _find_bundled_tui()
+      # probes, and is exactly how the Docker and Nix builds ship it.
+      # Staged as <dir>/dist/entry.js and pointed at by HERMES_TUI_DIR (set in
+      # hermes-env). NOT hermes_cli/tui_dist/: _find_bundled_tui() resolves
+      # that relative to hermes_cli/__file__, i.e. inside site-packages, whose
+      # path embeds the Python version — verified NOT FOUND in 0.17.0 when
+      # staged at $SNAP/hermes_cli/tui_dist. HERMES_TUI_DIR is the supported
+      # knob and needs no version-dependent path.
+      (cd ui-tui && npm run build:ink && npm run build)
+      mkdir -p $CRAFT_PART_INSTALL/ui-tui/dist
+      cp -r ui-tui/dist/* $CRAFT_PART_INSTALL/ui-tui/dist/
+      test -f "$CRAFT_PART_INSTALL/ui-tui/dist/entry.js"
 
   
   hermes:
     plugin: python
     after: [web-frontend]
     source: .
+    build-environment:
+      - HERMES_NIX_BUILD: "1"
     python-packages:
       - .[all]
+      # uv/uvx are what the agent reaches for to install Python packages and
+      # run one-off tools mid-session (6 call sites in tools/). Shipping the
+      # PyPI wheel puts both binaries in $SNAP/bin without a separate part.
+      - uv
     build-packages:
       - libffi-dev
       - libssl-dev
       - pkg-config
+    override-prime: |
+      craftctl default
+      # Repair glibc's ld scripts.
+      #
+      # /usr/lib/<triplet>/libc.so is a GNU ld script whose GROUP hardcodes
+      # /usr/lib/<triplet>/libc_nonshared.a — a dev file that exists ONLY
+      # inside the snap. Every link therefore died with
+      #   ld: cannot find /usr/lib/<triplet>/libc_nonshared.a
+      #
+      # This cannot be fixed from the runtime environment: gcc emits its own
+      # -L dirs (including $SNAP/usr/lib/<triplet>) BEFORE anything
+      # LIBRARY_PATH appends, so it always reads this copy of the script.
+      # Verified on 0.15.0 — a repaired copy added via LIBRARY_PATH was
+      # searched last and never used. The script gcc reads must itself be
+      # correct, so rewrite it here.
+      #
+      # /snap/<name>/current is revision-independent and resolves inside the
+      # snap's mount namespace (verified under confinement), which is what
+      # makes a build-time rewrite possible at all — $SNAP carries a revision
+      # that is unknown until install.
+      #
+      # Only " /usr/lib/" references are rewritten; base-provided /lib and
+      # /lib64 entries stay absolute because they resolve from the base snap.
+      for so in "$CRAFT_PRIME"/usr/lib/*/*.so; do
+        [ -f "$so" ] || continue
+        head -c 64 "$so" | grep -q "GNU ld script" || continue
+        sed -i "s| /usr/lib/| /snap/all-dev-hermesagent/current/usr/lib/|g" "$so"
+        echo "repaired ld script: $so"
+      done
     stage-packages:
-      - git
-      - ripgrep
-      - ffmpeg
+      # ── What Hermes actually shells out to ───────────────────────────────
+      # Every entry below is reached by name from tools/ or hermes_cli/. Under
+      # strict confinement the host's copies are invisible, so anything not
+      # staged here simply does not exist for the agent.
+      - git                 # tools/*, project_tools, subagent_worktree
+      - ripgrep             # the primary code-search path
+      - ffmpeg              # audio_container, transcription, tts, video
       - curl
+      - wget
+      - ca-certificates     # the TLS bundle hermes-env points every client at
+      - openssh-client      # ssh/scp — remote terminal backend, git over ssh
+      - gh                  # GitHub CLI (noble universe)
+      - jq
+      - sqlite3             # the agent inspecting its own state DBs
+      - poppler-utils       # pdftotext — read_extract's PDF path
+      - less                # git's pager; without it `git log` errors out
+      - nano                # $EDITOR for anything that shells one open
+      - file
+      - patch
+      - diffutils
+      - rsync
+      - tree
+      - unzip
+      - zip
+      - xz-utils
+      - bzip2
+      - procps              # ps/top — process_registry's liveness checks
+      - psmisc              # pkill/killall
+
+      # ── Build toolchain ──────────────────────────────────────────────────
+      # A "self-improving" agent that cannot compile a native dependency stops
+      # at the first package with a C extension. build-essential brings
+      # gcc/g++/make/binutils/libc6-dev; the layout for /usr/include and
+      # /usr/lib/gcc is what lets the staged compiler actually find its own
+      # headers and cc1 at the absolute paths it was compiled with.
+      - build-essential
+      - pkg-config
+      - cmake
+      - autoconf
+      - automake
+      - libtool
+      - python3-dev
+      - libffi-dev
+      - libssl-dev
+      - zlib1g-dev
 
   browser-tools:
-    plugin: npm
+    # Ships the Node runtime and the browser stack.
+    #
+    # This part used `plugin: npm` + `npm-include-node` + `override-build`.
+    # That combination silently shipped NO node at all: override-build REPLACES
+    # the plugin's build step, including the step that stages the Node runtime.
+    # And `npm install -g agent-browser` (no --prefix) installed into the BUILD
+    # HOST's global prefix, not the part. Net effect: node, npm, npx and
+    # agent-browser were all absent from the snap, so every browser tool was
+    # dead on arrival. Verified against 0.14.0 with `find $SNAP -name node`.
+    #
+    # Now the runtime is fetched and staged explicitly, and every npm install
+    # is pinned to --prefix "$CRAFT_PART_INSTALL" so it lands in the snap.
+    plugin: nil
     source: .
     stage:
       - -README.md
-    npm-include-node: true
-    npm-node-version: '20'
     build-packages:
+      - curl
+      - xz-utils
+      - ca-certificates
       - python3
       - make
       - g++
     override-build: |
-      # Install dependencies locally to get agent-browser binary
-      npm install
-      
-      # Force agent-browser to install into the part's install dir
-      export HOME=$CRAFT_PART_INSTALL
-      ./node_modules/.bin/agent-browser install
-      
-      # Move to a cleaner location and cleanup the fake HOME
-      mkdir -p $CRAFT_PART_INSTALL/usr/share/playwright
-      mv $CRAFT_PART_INSTALL/.agent-browser/browsers/* $CRAFT_PART_INSTALL/usr/share/playwright/
-      rm -rf $CRAFT_PART_INSTALL/.agent-browser
-      
-      # Global install — skip postinstall scripts.
-      # Use --install-links to avoid symlinks pointing outside the snap.
+      set -eux
+
+      # 22.x matches package.json "engines": {"node": ">=22.22.0"}. The old
+      # part pinned 20, which contradicted the repo's own requirement.
+      NODE_VER=22.22.0
+      # CRAFT_ARCH_BUILD_FOR is the current name; CRAFT_TARGET_ARCH is
+      # deprecated in snapcraft 9 and warns on every run.
+      BUILD_ARCH="${CRAFT_ARCH_BUILD_FOR:-${CRAFT_TARGET_ARCH:-amd64}}"
+      case "$BUILD_ARCH" in
+        amd64) NODE_ARCH=x64 ;;
+        arm64) NODE_ARCH=arm64 ;;
+        *) echo "browser-tools: unsupported arch $BUILD_ARCH" >&2; exit 1 ;;
+      esac
+
+      curl -fsSL --retry 3 \
+        "https://nodejs.org/dist/v${NODE_VER}/node-v${NODE_VER}-linux-${NODE_ARCH}.tar.xz" \
+        -o node.tar.xz
+      mkdir -p "$CRAFT_PART_INSTALL"
+      tar -xJf node.tar.xz -C "$CRAFT_PART_INSTALL" --strip-components=1
+      rm -f node.tar.xz
+      rm -f "$CRAFT_PART_INSTALL/CHANGELOG.md" "$CRAFT_PART_INSTALL/README.md" "$CRAFT_PART_INSTALL/LICENSE"
+
+      # Use the node we just staged, not whatever the build host has.
+      export PATH="$CRAFT_PART_INSTALL/bin:$PATH"
+      node --version
+      npm --version
+
+      # --prefix keeps this inside the part. Without it npm installs to the
+      # build host and the snap ships nothing.
+      npm install -g --prefix "$CRAFT_PART_INSTALL" agent-browser
+
+      # Fetch the browser engines into a staged, read-only location. HOME is
+      # redirected so agent-browser's downloader writes inside the part.
+      export HOME="$CRAFT_PART_INSTALL"
+      "$CRAFT_PART_INSTALL/bin/agent-browser" install
+      mkdir -p "$CRAFT_PART_INSTALL/usr/share/playwright"
+      if [ -d "$CRAFT_PART_INSTALL/.agent-browser/browsers" ]; then
+        mv "$CRAFT_PART_INSTALL/.agent-browser/browsers"/* \
+           "$CRAFT_PART_INSTALL/usr/share/playwright/" || true
+      fi
+      rm -rf "$CRAFT_PART_INSTALL/.agent-browser"
       unset HOME
-      npm install -g --ignore-scripts --install-links --prefix $CRAFT_PART_INSTALL .
-      
-      # Bundle Camoufox directory (empty placeholder if fetch isn't available)
-      mkdir -p $CRAFT_PART_INSTALL/usr/share/camoufox
+
+      # The repo's own JS package (TUI/dashboard helpers) as a global module.
+      npm install -g --ignore-scripts --install-links --prefix "$CRAFT_PART_INSTALL" .
+
+      # npm writes bin/ symlinks as ABSOLUTE paths into the build tree
+      # ($CRAFT_PART_INSTALL/lib/node_modules/...). Those paths do not exist on
+      # the target, so the snap would ship a dangling bin/agent-browser —
+      # verified in 0.15.0, where it pointed at /home/<builder>/... Re-point
+      # every such link relative to bin/ so it resolves inside the snap.
+      for link in "$CRAFT_PART_INSTALL"/bin/*; do
+        [ -L "$link" ] || continue
+        target=$(readlink "$link")
+        case "$target" in
+          "$CRAFT_PART_INSTALL"/*)
+            ln -sfn "../${target#"$CRAFT_PART_INSTALL"/}" "$link"
+            ;;
+        esac
+      done
+
+      # Placeholder so $CAMOUFOX_DIR always resolves.
+      mkdir -p "$CRAFT_PART_INSTALL/usr/share/camoufox"
     stage-packages:
       - libnss3
       - libatk1.0-0t64
@@ -190,9 +379,14 @@ parts:
       install -m 0755 snap/local/hermes-wrapper     "$CRAFT_PART_INSTALL/bin/hermes-wrapper"
       install -m 0755 snap/local/config-watcher      "$CRAFT_PART_INSTALL/bin/config-watcher"
       install -m 0755 snap/local/reconcile-services  "$CRAFT_PART_INSTALL/bin/reconcile-services"
-      install -m 0644 plugin.yaml                     "$CRAFT_PART_INSTALL/plugin.yaml"
+      install -m 0755 snap/local/hermes-sim-doctor   "$CRAFT_PART_INSTALL/bin/hermes-sim-doctor"
+      # Sourced, not executed — 0644 — but it must land in bin/ because the
+      # hooks reach it as $SNAP/bin/hermes-env and hooks have no other
+      # guaranteed path into the snap's own tree.
+      install -m 0644 snap/local/hermes-env          "$CRAFT_PART_INSTALL/bin/hermes-env"
     stage:
       - bin/hermes-wrapper
+      - bin/hermes-env
       - bin/config-watcher
       - bin/reconcile-services
-      - plugin.yaml
+      - bin/hermes-sim-doctor

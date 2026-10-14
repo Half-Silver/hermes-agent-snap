@@ -12,7 +12,11 @@
         "ct-node-id": "<ALL_APP_NODE_ID>",
         "ct-callback-url": "<ALL_APP_CALLBACK_URL>",
         "ct-deployment-id": "<ALL_APP_DEPLOYMENT_ID>",
-        "ct-snap-name": "all-dev-hermesagent"
+        "ct-snap-name": "all-dev-hermesagent",
+        "dashboard-username": "<ALL_APP_DASHBOARD_USERNAME>",
+        "dashboard-password": "<ALL_APP_DASHBOARD_PASSWORD>",
+        "dashboard-service": "enabled",
+        "gateway-service": "auto"
       }
     }
   ],
@@ -21,7 +25,6 @@
   "post_service_actions": [
     {
       "names": [
-        "all-dev-hermesagent.ct-engine",
         "all-dev-hermesagent.dashboard",
         "all-dev-hermesagent.config-watcher"
       ],
@@ -47,6 +50,16 @@
     {
       "plug": "all-dev-hermesagent:removable-media",
       "slot": ":removable-media",
+      "action": "connect"
+    },
+    {
+      "plug": "all-dev-hermesagent:browser-support",
+      "slot": ":browser-support",
+      "action": "connect"
+    },
+    {
+      "plug": "all-dev-hermesagent:opengl",
+      "slot": ":opengl",
       "action": "connect"
     }
   ]

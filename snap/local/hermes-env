@@ -1,0 +1,314 @@
+# shellcheck shell=sh
+# ─────────────────────────────────────────────────────────────────────────────
+# snap/local/hermes-env — the simulated-system contract.
+#
+# Hermes is a general-purpose agent: it shells out to git/bash/ssh/uv/npm,
+# writes to $HOME, compiles things, and generally expects an ordinary Linux
+# box. Under `confinement: strict` it gets none of that for free — so this
+# file MANUFACTURES one inside $SNAP_COMMON and exports the env that points
+# every tool at it.
+#
+# Sourced (never executed) by bin/hermes-wrapper, the install hook, and the
+# configure hook, so the CLI, the daemons, and `snap set` all agree on where
+# the world is.
+#
+# Why $SNAP_COMMON and not $SNAP_USER_DATA: snapd's default $HOME for a daemon
+# is /root/snap/<snap>/<revision>, which is REVISION-SCOPED — every `snap
+# refresh` moves it and the old one is garbage-collected. Hermes writes agent
+# state, SSH keys, OAuth tokens, npm/pip installs and checkpoints through
+# expanduser("~"), so that default silently discards the agent's accumulated
+# world on upgrade. $SNAP_COMMON is the one writable area that is stable
+# across revisions.
+#
+# Why not layouts for $HOME: snapd forbids layout targets under /home, /root,
+# /tmp and /var/snap, so the home can't be bind-mounted to a "real" path. It
+# is instead a real directory that $HOME simply points at — which is all any
+# POSIX tool actually checks.
+# ─────────────────────────────────────────────────────────────────────────────
+
+: "${SNAP:?hermes-env must run inside a snap}"
+: "${SNAP_COMMON:?hermes-env must run inside a snap}"
+
+# ── The simulated filesystem ────────────────────────────────────────────────
+#
+#   $SNAP_COMMON/            ← HERMES_HOME (agent state, .env, config.yaml)
+#   ├── home/                ← $HOME
+#   │   ├── workspace/       ← the agent's cwd; where it does its work
+#   │   ├── .local/bin/      ← on PATH: pip --user, uv tool, cargo
+#   │   ├── .npm-global/bin/ ← on PATH: npm -g
+#   │   ├── .config .cache .local/share .local/state   ← XDG
+#   │   └── .ssh/            ← 0700
+#   ├── tmp/                 ← TMPDIR (disk-backed; the snap's private /tmp is
+#   │                          tmpfs, so a large download would eat RAM)
+#   ├── run/                 ← XDG_RUNTIME_DIR (0700)
+#   └── usr/local/           ← bind-mounted to /usr/local by the layout, so
+#                              `install` into a real absolute path works
+
+HERMES_SIM_HOME="$SNAP_COMMON/home"
+HERMES_SIM_TMP="$SNAP_COMMON/tmp"
+HERMES_SIM_RUN="$SNAP_COMMON/run"
+HERMES_SIM_LOCAL="$SNAP_COMMON/usr/local"
+
+# Operator override: `snap set … workspace-dir=/path`. snapctl is unavailable
+# in some contexts (and absent during early install), so failure is non-fatal.
+HERMES_SIM_WORKSPACE="$(snapctl get workspace-dir 2>/dev/null || true)"
+[ -n "$HERMES_SIM_WORKSPACE" ] || HERMES_SIM_WORKSPACE="$HERMES_SIM_HOME/workspace"
+
+# Idempotent: cheap enough to run on every daemon start, and it self-heals a
+# tree that was partially removed between runs.
+hermes_sim_bootstrap() {
+    mkdir -p \
+        "$HERMES_SIM_HOME" \
+        "$HERMES_SIM_WORKSPACE" \
+        "$HERMES_SIM_HOME/.config" \
+        "$HERMES_SIM_HOME/.cache" \
+        "$HERMES_SIM_HOME/.local/bin" \
+        "$HERMES_SIM_HOME/.local/lib" \
+        "$HERMES_SIM_HOME/.local/share" \
+        "$HERMES_SIM_HOME/.local/state" \
+        "$HERMES_SIM_HOME/.npm-global/bin" \
+        "$HERMES_SIM_TMP" \
+        "$HERMES_SIM_LOCAL/bin" \
+        "$HERMES_SIM_LOCAL/lib" \
+        "$HERMES_SIM_LOCAL/share" \
+        "$HERMES_SIM_LOCAL/include" \
+        2>/dev/null || true
+
+    # Secrets-bearing dirs: tighten even though the snap is single-tenant, so
+    # ssh(1) doesn't refuse the key material it finds there.
+    mkdir -p "$HERMES_SIM_HOME/.ssh" 2>/dev/null || true
+    chmod 0700 "$HERMES_SIM_HOME/.ssh" 2>/dev/null || true
+    mkdir -p "$HERMES_SIM_RUN" 2>/dev/null || true
+    chmod 0700 "$HERMES_SIM_RUN" 2>/dev/null || true
+
+    hermes_sim_seed_gitconfig
+    hermes_sim_link_browsers
+}
+
+# Point agent-browser at the bundled Chrome.
+#
+# agent-browser does NOT consult PLAYWRIGHT_BROWSERS_PATH — it only probes its
+# own cache at $HOME/.agent-browser/browsers, then system/Puppeteer/Playwright
+# caches. The snap stages Chrome at $SNAP/usr/share/playwright, so every launch
+# failed with "Chrome not found" even though the binary was right there
+# (verified on 0.18.0). Symlink its cache at the path it actually looks in.
+#
+# Re-pointed on every bootstrap rather than created once: $SNAP carries the
+# revision, so a refresh would otherwise leave the link aimed at a
+# garbage-collected path and Chrome would "vanish" after an upgrade.
+hermes_sim_link_browsers() {
+    [ -d "$SNAP/usr/share/playwright" ] || return 0
+    mkdir -p "$HERMES_SIM_HOME/.agent-browser" 2>/dev/null || return 0
+    ln -sfn "$SNAP/usr/share/playwright" \
+        "$HERMES_SIM_HOME/.agent-browser/browsers" 2>/dev/null || true
+}
+
+
+# git refuses to commit without an identity, and refuses to touch a repo it
+# thinks belongs to someone else. Both are fatal to an agent that works in git
+# repos, and neither has a sane default inside a snap — so seed one. Written
+# only when absent, so an operator's edits (or `snap set git-user-*`) win.
+hermes_sim_seed_gitconfig() {
+    _gitconfig="$HERMES_SIM_HOME/.gitconfig"
+    [ -e "$_gitconfig" ] && return 0
+    cat > "$_gitconfig" <<'GITCONFIG'
+# Seeded by the all-dev-hermesagent snap on first start.
+# Override with:  snap set all-dev-hermesagent git-user-name=… git-user-email=…
+[user]
+	name = Hermes Agent
+	email = hermes@localhost
+[init]
+	defaultBranch = main
+[safe]
+	# The snap's daemons run as root while checkouts may be owned by another
+	# uid (removable-media, restored backups). Without this git aborts with
+	# "detected dubious ownership" on every repo it did not create itself.
+	directory = *
+[advice]
+	detachedHead = false
+GITCONFIG
+    chmod 0600 "$_gitconfig" 2>/dev/null || true
+}
+
+# ── Architecture triplet ────────────────────────────────────────────────────
+# Needed to point the compiler and pkg-config at the staged multiarch dirs.
+# $CRAFT_ARCH_TRIPLET only exists at build time; $SNAP_ARCH is the runtime one.
+case "${SNAP_ARCH:-amd64}" in
+    amd64) HERMES_SIM_TRIPLET="x86_64-linux-gnu" ;;
+    arm64) HERMES_SIM_TRIPLET="aarch64-linux-gnu" ;;
+    armhf) HERMES_SIM_TRIPLET="arm-linux-gnueabihf" ;;
+    ppc64el) HERMES_SIM_TRIPLET="powerpc64le-linux-gnu" ;;
+    s390x) HERMES_SIM_TRIPLET="s390x-linux-gnu" ;;
+    riscv64) HERMES_SIM_TRIPLET="riscv64-linux-gnu" ;;
+    *) HERMES_SIM_TRIPLET="x86_64-linux-gnu" ;;
+esac
+
+# Export the contract. Split from the mkdir pass so hooks that only need the
+# variables (configure) don't pay for the filesystem work.
+hermes_sim_export() {
+    # ── Identity ────────────────────────────────────────────────────────────
+    # Daemons run as root with no login session, so USER/LOGNAME arrive empty.
+    # git, ssh, npm and half of Hermes' shell-outs read them; an empty USER
+    # produces confusing "unknown user" failures deep inside subprocesses.
+    export HOME="$HERMES_SIM_HOME"
+    export USER="${USER:-root}"
+    export LOGNAME="${LOGNAME:-$USER}"
+    export SHELL="${SHELL:-/bin/bash}"
+    export TERM="${TERM:-xterm-256color}"
+
+    # C.UTF-8 is the only locale guaranteed present in core24. Without it
+    # Python defaults to ASCII for subprocess I/O and any tool output with a
+    # non-ASCII byte raises UnicodeDecodeError mid-turn.
+    export LANG="${LANG:-C.UTF-8}"
+    export LC_ALL="${LC_ALL:-C.UTF-8}"
+
+    # ── XDG ─────────────────────────────────────────────────────────────────
+    export XDG_CONFIG_HOME="$HERMES_SIM_HOME/.config"
+    export XDG_CACHE_HOME="$HERMES_SIM_HOME/.cache"
+    export XDG_DATA_HOME="$HERMES_SIM_HOME/.local/share"
+    export XDG_STATE_HOME="$HERMES_SIM_HOME/.local/state"
+    export XDG_RUNTIME_DIR="$HERMES_SIM_RUN"
+
+    # ── Temp ────────────────────────────────────────────────────────────────
+    export TMPDIR="$HERMES_SIM_TMP"
+    export TMP="$TMPDIR"
+    export TEMP="$TMPDIR"
+
+    # ── PATH ────────────────────────────────────────────────────────────────
+    # Order matters: agent-installed binaries first (so `pip install --user`
+    # and `npm -g` take effect without a restart), then the snap's own
+    # staging, then whatever we inherited.
+    #
+    # PREPEND, never replace. snapd populates PATH for apps and hooks with
+    # entries we don't own — most importantly /usr/bin, where it bind-mounts
+    # `snapctl`. Overwriting PATH outright makes every `snapctl get` in the
+    # configure hook fail with "command not found", which silently reduces
+    # `snap set` to a no-op. The guard below keeps this idempotent when the
+    # file is sourced more than once in a process tree.
+    if [ -z "${HERMES_SIM_PATH_APPLIED:-}" ]; then
+        # If we somehow inherited nothing usable, fall back to the base
+        # snap's standard dirs rather than shipping an empty PATH.
+        case ":${PATH:-}:" in
+            *":/usr/bin:"*) : ;;
+            *) PATH="${PATH:+$PATH:}/usr/sbin:/usr/bin:/sbin:/bin" ;;
+        esac
+        PATH="$HERMES_SIM_HOME/.local/bin:$HERMES_SIM_HOME/.npm-global/bin:/usr/local/bin:$SNAP/bin:$SNAP/usr/bin:$SNAP/usr/local/bin:$PATH"
+        export PATH
+        export HERMES_SIM_PATH_APPLIED=1
+    fi
+
+    # Staged shared libraries. Appended, never replaced — snapcraft's own
+    # command-chain already put the base+python entries here and clobbering
+    # them breaks the interpreter itself.
+    export LD_LIBRARY_PATH="$SNAP/usr/lib/$HERMES_SIM_TRIPLET:$SNAP/usr/lib:$SNAP/lib/$HERMES_SIM_TRIPLET${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+    # ── TLS ─────────────────────────────────────────────────────────────────
+    # Set only when a bundle is actually present: pointing these at a missing
+    # file is worse than leaving them unset, because requests/curl/node then
+    # fail closed on every HTTPS call instead of falling back to certifi.
+    for _ca in "$SNAP/etc/ssl/certs/ca-certificates.crt" /etc/ssl/certs/ca-certificates.crt; do
+        [ -r "$_ca" ] || continue
+        export SSL_CERT_FILE="$_ca"
+        export REQUESTS_CA_BUNDLE="$_ca"
+        export CURL_CA_BUNDLE="$_ca"
+        export GIT_SSL_CAINFO="$_ca"
+        export NODE_EXTRA_CA_CERTS="$_ca"
+        break
+    done
+    for _cadir in "$SNAP/etc/ssl/certs" /etc/ssl/certs; do
+        [ -d "$_cadir" ] || continue
+        export SSL_CERT_DIR="$_cadir"
+        break
+    done
+
+    # ── git ─────────────────────────────────────────────────────────────────
+    # git resolves its subcommands (git-remote-https, git-merge, …) from a
+    # compiled-in /usr/lib/git-core. The layout bind-mounts that path, but
+    # GIT_EXEC_PATH is kept as a belt-and-braces fallback for hooks, which run
+    # before layouts are guaranteed to be in place.
+    export GIT_EXEC_PATH="$SNAP/usr/lib/git-core"
+    export GIT_TEMPLATE_DIR="$SNAP/usr/share/git-core/templates"
+    export GIT_CONFIG_NOSYSTEM=1
+    export GIT_CONFIG_GLOBAL="$HERMES_SIM_HOME/.gitconfig"
+
+    # ── Python ──────────────────────────────────────────────────────────────
+    # `pip install --user` lands in the simulated home and is immediately on
+    # PATH, so the agent can add a dependency mid-session and use it.
+    export PYTHONUSERBASE="$HERMES_SIM_HOME/.local"
+    export PIP_CACHE_DIR="$HERMES_SIM_HOME/.cache/pip"
+    export PIP_DISABLE_PIP_VERSION_CHECK=1
+    export PYTHONPYCACHEPREFIX="$HERMES_SIM_HOME/.cache/pycache"
+
+    # ── uv ──────────────────────────────────────────────────────────────────
+    export UV_CACHE_DIR="$HERMES_SIM_HOME/.cache/uv"
+    export UV_TOOL_DIR="$HERMES_SIM_HOME/.local/share/uv/tools"
+    export UV_TOOL_BIN_DIR="$HERMES_SIM_HOME/.local/bin"
+    export UV_PYTHON_INSTALL_DIR="$HERMES_SIM_HOME/.local/share/uv/python"
+    export UV_NO_MODIFY_PATH=1
+
+    # ── Node / npm ──────────────────────────────────────────────────────────
+    # $SNAP is read-only, so npm's default global prefix is unwritable and
+    # `npm i -g` dies on EROFS. Redirect it into the simulated home.
+    export NPM_CONFIG_PREFIX="$HERMES_SIM_HOME/.npm-global"
+    export NPM_CONFIG_CACHE="$HERMES_SIM_HOME/.cache/npm"
+    export NPM_CONFIG_UPDATE_NOTIFIER=false
+    export NPM_CONFIG_FUND=false
+
+    # ── Build toolchain ─────────────────────────────────────────────────────
+    # A staged gcc still hunts for headers and libs at absolute /usr paths.
+    # The layout supplies /usr/include and /usr/lib/gcc; these vars cover the
+    # multiarch dirs the layout can't reasonably shadow.
+    export CC="${CC:-gcc}"
+    export CXX="${CXX:-g++}"
+    # gcc resolves cc1/cc1plus and its crt objects from a prefix compiled in at
+    # build time. The /usr/lib/gcc layout covers that, but layouts are a mount
+    # concern and this var is the in-process fallback if one fails to apply.
+    # The trailing slash is required — gcc concatenates it verbatim.
+    export GCC_EXEC_PREFIX="$SNAP/usr/lib/gcc/"
+    export C_INCLUDE_PATH="$SNAP/usr/include:$SNAP/usr/include/$HERMES_SIM_TRIPLET${C_INCLUDE_PATH:+:$C_INCLUDE_PATH}"
+    export CPLUS_INCLUDE_PATH="$C_INCLUDE_PATH"
+    # NB: glibc's libc.so ld script is repaired at BUILD time (see the
+    # hermes part's override-prime in snapcraft.yaml), not here. gcc emits its
+    # own -L dirs before anything LIBRARY_PATH appends, so a runtime fix via
+    # this variable is searched last and never wins.
+    export LIBRARY_PATH="$SNAP/usr/lib/$HERMES_SIM_TRIPLET:$SNAP/usr/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+    export PKG_CONFIG_PATH="$SNAP/usr/lib/$HERMES_SIM_TRIPLET/pkgconfig:$SNAP/usr/lib/pkgconfig:$SNAP/usr/share/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+
+    # ── Browser ─────────────────────────────────────────────────────────────
+    export PLAYWRIGHT_BROWSERS_PATH="$SNAP/usr/share/playwright"
+    export CAMOUFOX_DIR="$SNAP/usr/share/camoufox"
+    # Chromium's own setuid/userns sandbox cannot start under snap
+    # confinement: the helper isn't setuid inside the squashfs, and Ubuntu
+    # 24.04+ blocks unprivileged user namespaces by default. browser_tool
+    # auto-injects these args when it detects euid 0, but the detection reads
+    # /proc/sys/kernel/apparmor_restrict_unprivileged_userns — which apparmor
+    # may deny us — so set the documented knob explicitly rather than rely on
+    # a probe that can fail closed. (browser_tool only fills this in when
+    # unset, so an operator override still wins.)
+    # --disable-dev-shm-usage: the snap's /dev/shm is small enough that
+    # Chromium's shared-memory renderer allocations abort without it.
+    export AGENT_BROWSER_ARGS="${AGENT_BROWSER_ARGS:---no-sandbox,--disable-dev-shm-usage}"
+
+    # ── Hermes ──────────────────────────────────────────────────────────────
+    # HERMES_HOME stays at $SNAP_COMMON (not $HOME) — deployed devices already
+    # have state there and moving it would strand their .env/config.yaml.
+    export HERMES_HOME="$SNAP_COMMON"
+    export HERMES_WEB_DIST="$SNAP/hermes_cli/web_dist"
+    # The dashboard's Chat tab runs the Ink/React TUI over a PTY. Point it at
+    # the prebuilt bundle staged by the web-frontend part; without this hermes
+    # hunts for a ui-tui/ source checkout that a packaged build never ships and
+    # Chat dies with "Chat unavailable: 1".
+    export HERMES_TUI_DIR="$SNAP/ui-tui"
+    # Point every "where does work happen" surface at the one workspace dir:
+    # the TUI's cwd, the terminal tool's shell cwd, and the dashboard's file
+    # browser root.
+    export HERMES_CWD="$HERMES_SIM_WORKSPACE"
+    export TERMINAL_CWD="$HERMES_SIM_WORKSPACE"
+    export HERMES_DASHBOARD_FILES_ROOT="$HERMES_SIM_WORKSPACE"
+    # Docker/Singularity/Modal backends can't reach a daemon from inside strict
+    # confinement; pin the terminal tool to the local backend so it doesn't
+    # probe for one and degrade on every call.
+    export TERMINAL_ENV="${TERMINAL_ENV:-local}"
+
+    export HERMES_SIM_WORKSPACE
+}
