@@ -513,3 +513,19 @@ $RECYCLE.BIN/
 *.msm
 *.msp
 *.lnk
+
+
+# Automatically merged missing rules from local .gitignore.template (2026-12-10)
+.env.*.local
+!.env.example
+!src/**
+**/.DS_Store
+**/__pycache__/
+**/*.py[cod]
+**/*.egg-info/
+**/node_modules/
+**/dist/
+**/build/
+**/.pytest_cache/
+**/.ruff_cache/
+**/.venv/
