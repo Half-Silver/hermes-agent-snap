@@ -58,6 +58,23 @@ set a password through its built-in prompt.
 
 ---
 
+## Webapp (replaces the Web Dashboard)
+
+Upstream has deprecated the Web Dashboard in favour of the **Webapp**, the
+Hermes Desktop workspace in a browser, served by the gateway itself. The snap
+ships it prebuilt and turns it on by default:
+
+```bash
+# http://<device>:9120 — sign in with dashboard-username / dashboard-password
+sudo snap set all-dev-hermesagent webapp=disabled        # turn it off
+sudo snap set all-dev-hermesagent webapp-port=9120 webapp-host=0.0.0.0
+```
+
+It binds `0.0.0.0` only when dashboard credentials are set (otherwise
+`127.0.0.1`; reach it with `ssh -L 9120:127.0.0.1:9120 <device>`). Changing
+these keys restarts the gateway. The old dashboard on port 9119 keeps running
+until you disable it with `dashboard-service=disabled`.
+
 ## The Simulated System
 
 Hermes is `confinement: strict`, so it cannot see the host's filesystem, home
