@@ -230,6 +230,54 @@ if [ "$HERMES_SIM_WORKSPACE" != "$WS_LAST" ]; then
     fi
 fi
 
+# --- Webapp (browser-hosted Hermes Desktop, served by the gateway) ---
+# Upstream's replacement for the Web Dashboard. It signs in with the same
+# dashboard-username / dashboard-password. Defaults: on, port 9120, bound to
+# 0.0.0.0 when dashboard credentials exist (upstream refuses a non-loopback
+# bind without sign-in) and 127.0.0.1 otherwise.
+#
+#   snap set <snap> webapp=disabled          # turn it off
+#   snap set <snap> webapp-host=127.0.0.1 webapp-port=9120
+#
+# The gateway reads webapp.* once at start, so restart it only when the
+# applied values actually change.
+WEBAPP=$(snapctl get webapp 2>/dev/null || true)
+WEBAPP_HOST=$(snapctl get webapp-host 2>/dev/null || true)
+WEBAPP_PORT=$(snapctl get webapp-port 2>/dev/null || true)
+case "$WEBAPP" in
+    ""|enabled) WEBAPP_ENABLED=true ;;
+    disabled)   WEBAPP_ENABLED=false ;;
+    *) echo "webapp must be 'enabled' or 'disabled', got '$WEBAPP'" >&2; exit 1 ;;
+esac
+if [ -z "$WEBAPP_HOST" ]; then
+    if [ -n "$DASH_USER" ] && [ -n "$DASH_PW_HASH" ]; then
+        WEBAPP_HOST=0.0.0.0
+    else
+        WEBAPP_HOST=127.0.0.1
+    fi
+fi
+[ -n "$WEBAPP_PORT" ] || WEBAPP_PORT=9120
+case "$WEBAPP_PORT" in
+    *[!0-9]*) echo "webapp-port must be a number, got '$WEBAPP_PORT'" >&2; exit 1 ;;
+esac
+WEBAPP_STATE="$SNAP_COMMON/.webapp.state"
+WEBAPP_WANT="$WEBAPP_ENABLED $WEBAPP_HOST $WEBAPP_PORT"
+WEBAPP_LAST=""
+[ -f "$WEBAPP_STATE" ] && WEBAPP_LAST=$(cat "$WEBAPP_STATE" 2>/dev/null || true)
+if [ "$WEBAPP_WANT" != "$WEBAPP_LAST" ]; then
+    if "$SNAP/bin/hermes" config set webapp.enabled "$WEBAPP_ENABLED" >/dev/null 2>&1 \
+        && "$SNAP/bin/hermes" config set webapp.host "$WEBAPP_HOST" >/dev/null 2>&1 \
+        && "$SNAP/bin/hermes" config set webapp.port "$WEBAPP_PORT" >/dev/null 2>&1; then
+        printf '%s' "$WEBAPP_WANT" > "$WEBAPP_STATE" 2>/dev/null || true
+        if snapctl services all-dev-hermesagent.gateway 2>/dev/null \
+            | awk 'NR>1 && $3 == "active" { found = 1 } END { exit !found }'; then
+            snapctl restart all-dev-hermesagent.gateway 2>/dev/null || true
+        fi
+    else
+        echo "warning: could not write webapp settings to config.yaml" >&2
+    fi
+fi
+
 # --- Reconcile services to the freshly-written config ---
 # Brings the gateway up/down to match configured messaging tokens (and reloads
 # it so new tokens connect). Same code path the config-watcher daemon runs for
