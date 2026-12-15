@@ -194,26 +194,75 @@ parts:
       test -f "$CRAFT_PART_INSTALL/hermes_cli/web_dist/index.html"
 
   hermes:
-    plugin: python
+    # Upstream now gates every dependency on python_version >= '3.14' and
+    # ships a pinned python-build-standalone 3.14 (pm/lock.json). The old
+    # `plugin: python` used core24's 3.12, so pip silently installed none of
+    # the dependencies and 0.20.0 x1 died with "No module named 'ruamel'".
+    # Stage that same interpreter at the snap root (bin/python3,
+    # lib/python3.14) -- python-build-standalone is relocatable -- and install
+    # the locked dependency set into it with the pinned uv.
+    plugin: nil
     after: [web-frontend]
     source: .
     build-environment:
       - HERMES_NIX_BUILD: "1"
-    python-packages:
-      # [messaging] = Telegram/Discord/Slack. Upstream dropped it from [all]
-      # (2026-05-12) in favour of lazy-installing on first use, but the
-      # configure hook exposes those tokens as snap config, so the gateway
-      # must find the libraries already bundled -- never depend on a runtime
-      # pip install for a platform we advertise.
-      - .[all,messaging]
-      # uv/uvx are what the agent reaches for to install Python packages and
-      # run one-off tools mid-session (6 call sites in tools/). Shipping the
-      # PyPI wheel puts both binaries in $SNAP/bin without a separate part.
-      - uv
     build-packages:
+      - curl
+      - ca-certificates
       - libffi-dev
       - libssl-dev
       - pkg-config
+    override-build: |
+      set -eux
+      BUILD_ARCH="${CRAFT_ARCH_BUILD_FOR:-amd64}"
+      case "$BUILD_ARCH" in
+        amd64) PLAT=linux-x64 ;;
+        arm64) PLAT=linux-arm64 ;;
+        *) echo "hermes: unsupported arch $BUILD_ARCH" >&2; exit 1 ;;
+      esac
+      TOOLS="$CRAFT_PART_BUILD/../python-tools"
+      rm -rf "$TOOLS" && mkdir -p "$TOOLS"
+      eval "$(python3 - "$PLAT" <<'PY'
+      import json, shlex, sys
+      pkgs = json.load(open("pm/lock.json"))["packages"]
+      py = pkgs["python"]["artifacts"][sys.argv[1]]
+      uv = pkgs["uv"]["artifacts"][sys.argv[1]]
+      print(f"PY_URL={shlex.quote(py['url'])} PY_SHA={py['sha256']} UV_URL={shlex.quote(uv['url'])} UV_SHA={uv['sha256']}")
+      PY
+      )"
+      curl -fsSL --retry 3 "$PY_URL" -o "$TOOLS/python.tar.gz"
+      echo "$PY_SHA  $TOOLS/python.tar.gz" | sha256sum -c -
+      curl -fsSL --retry 3 "$UV_URL" -o "$TOOLS/uv.tar.gz"
+      echo "$UV_SHA  $TOOLS/uv.tar.gz" | sha256sum -c -
+      tar -xzf "$TOOLS/python.tar.gz" -C "$CRAFT_PART_INSTALL" --strip-components=1
+      mkdir -p "$TOOLS/uv" && tar -xzf "$TOOLS/uv.tar.gz" -C "$TOOLS/uv" --strip-components=1
+      UV="$TOOLS/uv/uv"
+      PY="$CRAFT_PART_INSTALL/bin/python3"
+      "$PY" --version
+
+      # The exact dependency set upstream locks, hash-checked.
+      "$UV" export --frozen --no-emit-project --no-dev \
+        --extra all --extra messaging -o "$TOOLS/requirements.txt"
+      UV_CACHE_DIR="$TOOLS/uv-cache" "$UV" pip install --python "$PY" --break-system-packages \
+        --require-hashes -r "$TOOLS/requirements.txt"
+      UV_CACHE_DIR="$TOOLS/uv-cache" "$UV" pip install --python "$PY" --break-system-packages --no-deps .
+
+      # uv/uvx are what the agent reaches for to install packages and run
+      # one-off tools mid-session.
+      install -m 0755 "$TOOLS/uv/uv" "$TOOLS/uv/uvx" "$CRAFT_PART_INSTALL/bin/"
+
+      # Entry points were written with this build tree's interpreter path.
+      # Point them at the installed snap's interpreter (revision-independent,
+      # the same /snap/<name>/current trick the ld-script repair below uses).
+      for f in "$CRAFT_PART_INSTALL"/bin/*; do
+        [ -f "$f" ] && [ ! -L "$f" ] || continue
+        head -c 2 "$f" | grep -q '#!' || continue
+        head -n 1 "$f" | grep -q "$CRAFT_PART_INSTALL" || continue
+        sed -i "1s|.*|#!/snap/all-dev-hermesagent/current/bin/python3|" "$f"
+      done
+
+      # Fail the build, not the device, if the core imports are missing.
+      "$PY" -c "import ruamel.yaml, openai, hermes_cli.main, gateway, telegram; print('imports ok')"
     override-prime: |
       craftctl default
       # Repair glibc's ld scripts.
