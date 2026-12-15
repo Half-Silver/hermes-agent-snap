@@ -20,7 +20,7 @@ non-zero if the environment is broken.
   "snaps": [
     {
       "name": "all-dev-hermesagent",
-      "channel": "latest/stable",
+      "channel": "latest/beta",
       "refresh": true
     }
   ],
@@ -31,9 +31,11 @@ non-zero if the environment is broken.
         "openrouter-api-key": "<OPENROUTER_API_KEY>",
         "model": "openrouter/deepseek/deepseek-r1",
 
-        "dashboard-service": "enabled",
         "dashboard-username": "admin",
         "dashboard-password": "<STRONG_PASSWORD>",
+        "webapp": "enabled",
+        "webapp-port": "9120",
+        "dashboard-service": "disabled",
 
         "config-watcher-service": "enabled",
         "gateway-service": "auto",
@@ -56,13 +58,20 @@ non-zero if the environment is broken.
 }
 ```
 
+The web UI is the **Webapp** on port 9120 (`http://<node>:9120`), served by
+the gateway; the deprecated Web Dashboard (9119) is switched off with
+`dashboard-service=disabled`. Both sign in with `dashboard-username` /
+`dashboard-password`, which must be set for the Webapp to listen beyond
+loopback. The Webapp needs snap **0.21.0** or later, hence `latest/beta` until
+it reaches stable.
+
 `network` and `network-bind` auto-connect; the four above are manual-connect
 interfaces. On a store install they were observed to auto-connect too, but
 declaring them is harmless and makes the deployment explicit.
 
 ## Every key that actually exists
 
-Anything not in this list is ignored. Verified against the shipped 0.18.0
+Anything not in this list is ignored. Verified against the shipped 0.21.0
 `configure` hook, not from documentation.
 
 ### LLM providers → `.env`
@@ -79,7 +88,16 @@ Anything not in this list is ignored. Verified against the shipped 0.18.0
 Setting any messaging token brings the gateway up automatically when
 `gateway-service=auto`; removing all of them takes it down.
 
-### Web dashboard (port 9119)
+### Webapp (port 9120) — the web UI
+`webapp` (`enabled` default | `disabled`) · `webapp-host` · `webapp-port`
+(default `9120`)
+
+Upstream's replacement for the Web Dashboard: the browser-hosted Hermes
+Desktop, served by the gateway process. It signs in with the dashboard
+credentials below and binds `0.0.0.0` when they exist, `127.0.0.1` otherwise
+(override with `webapp-host`). Changing these keys restarts the gateway.
+
+### Sign-in, and the deprecated Web Dashboard (port 9119)
 `dashboard-username` · `dashboard-password` · `dashboard-password-hash` ·
 `dashboard-session-secret` · `dashboard-host`
 
@@ -112,8 +130,9 @@ hook generates a strong 64-char key if you enable the API server without one.
 ### Service control
 `dashboard-service` · `gateway-service` · `agent-service` · `acp-service` ·
 `config-watcher-service` — each `enabled` | `disabled`.
-`gateway-service` also accepts **`auto`** (the default): the gateway runs iff a
-messaging token *or* the API server is configured.
+`gateway-service` also accepts **`auto`** (the default): the gateway always
+runs, because it hosts the cron scheduler and the Webapp as well as messaging
+and the API server.
 
 ## Keys that do NOT exist
 
