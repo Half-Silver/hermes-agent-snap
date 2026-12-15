@@ -294,6 +294,9 @@ hermes_sim_export() {
     # have state there and moving it would strand their .env/config.yaml.
     export HERMES_HOME="$SNAP_COMMON"
     export HERMES_WEB_DIST="$SNAP/hermes_cli/web_dist"
+    # Prebuilt Webapp (web-frontend part). Setting it tells Hermes the bundle
+    # is packager-owned: serve it as-is, never build or mark it stale.
+    export HERMES_WEBAPP_DIST="$SNAP/webapp_dist"
     # Opt-in backends (providers, search, TTS, memory, extra platforms) are
     # NOT in [all]: tools/lazy_deps.py pip-installs them on first use. $SNAP is
     # read-only squashfs, so a venv-scoped install fails and the backend
