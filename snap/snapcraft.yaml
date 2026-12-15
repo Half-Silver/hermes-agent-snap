@@ -1,6 +1,6 @@
 name: all-dev-hermesagent
 base: core24
-version: '0.20.0'
+version: '0.21.0'
 summary: The self-improving AI agent
 title: Hermes Agent
 license: Apache-2.0
@@ -192,6 +192,17 @@ parts:
       # --- dashboard SPA --- (HERMES_WEB_DIST points here, set in hermes-env)
       node scripts/build/web.mjs --source "$PWD" --icons "$TOOLS/icons" --out "$CRAFT_PART_INSTALL/hermes_cli/web_dist"
       test -f "$CRAFT_PART_INSTALL/hermes_cli/web_dist/index.html"
+
+      # --- Webapp (browser-hosted Hermes Desktop) ---
+      # Upstream's replacement for the Web Dashboard, served by the gateway
+      # itself (webapp.port, default 9120). A snap can't build it on first use
+      # (read-only squashfs), so ship it prebuilt like the Docker image and Nix
+      # package do; HERMES_WEBAPP_DIST (hermes-env) marks it packager-owned so
+      # Hermes serves it as-is and never tries to rebuild it.
+      node apps/desktop/scripts/build-webapp.mjs
+      mkdir -p "$CRAFT_PART_INSTALL/webapp_dist"
+      cp -r apps/desktop/dist-webapp/. "$CRAFT_PART_INSTALL/webapp_dist/"
+      test -f "$CRAFT_PART_INSTALL/webapp_dist/index.html"
 
   hermes:
     # Upstream now gates every dependency on python_version >= '3.14' and
