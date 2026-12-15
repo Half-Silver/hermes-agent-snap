@@ -1,6 +1,6 @@
 name: all-dev-hermesagent
 base: core24
-version: '0.19.0'
+version: '0.20.0'
 summary: The self-improving AI agent
 title: Hermes Agent
 license: Apache-2.0
@@ -134,42 +134,65 @@ apps:
 
 parts:
   web-frontend:
-    plugin: npm
+    # Upstream now builds the frontends with pnpm 12 on Node >= 26 through
+    # scripts/build/*.mjs and refuses npm outright (root package.json
+    # preinstall). This mirrors the Dockerfile's frontend_build stage, with
+    # node and pnpm taken from the versions pinned in pm/lock.json (sha256
+    # verified) so the snap builds with exactly what upstream tests.
+    plugin: nil
     source: .
-    npm-include-node: true
-    npm-node-version: '20'
+    build-packages:
+      - curl
+      - xz-utils
+      - ca-certificates
+      - python3
+      - python3-venv
     override-build: |
-      export NODE_ENV=development
-      npm install --include=dev --legacy-peer-deps --no-package-lock
+      set -eux
+      BUILD_ARCH="${CRAFT_ARCH_BUILD_FOR:-amd64}"
+      case "$BUILD_ARCH" in
+        amd64) PLAT=linux-x64 ;;
+        arm64) PLAT=linux-arm64 ;;
+        *) echo "web-frontend: unsupported arch $BUILD_ARCH" >&2; exit 1 ;;
+      esac
+      # Tools and icons live outside the source tree: the build scripts refuse
+      # outputs that overlap their inputs.
+      TOOLS="$CRAFT_PART_BUILD/../frontend-tools"
+      rm -rf "$TOOLS" && mkdir -p "$TOOLS"
+      eval "$(python3 - "$PLAT" <<'PY'
+      import json, shlex, sys
+      pkgs = json.load(open("pm/lock.json"))["packages"]
+      node = pkgs["node"]["artifacts"][sys.argv[1]]
+      print(f"NODE_URL={shlex.quote(node['url'])} NODE_SHA={node['sha256']} PNPM_VER={pkgs['pnpm']['version']}")
+      PY
+      )"
+      curl -fsSL --retry 3 "$NODE_URL" -o "$TOOLS/node.tar.xz"
+      echo "$NODE_SHA  $TOOLS/node.tar.xz" | sha256sum -c -
+      mkdir -p "$TOOLS/node" && tar -xJf "$TOOLS/node.tar.xz" -C "$TOOLS/node" --strip-components=1
+      export PATH="$TOOLS/node/bin:$PATH"
+      (cd "$TOOLS" && npm install -g --prefix "$TOOLS/pnpm" "pnpm@$PNPM_VER")
+      export PATH="$TOOLS/pnpm/bin:$PATH" CI=1
+      node --version && pnpm --version
 
-      # --- dashboard SPA ---
-      (cd web && npx tsc -b || true && npx vite build)
-      mkdir -p $CRAFT_PART_INSTALL/hermes_cli/web_dist
-      cp -r hermes_cli/web_dist/* $CRAFT_PART_INSTALL/hermes_cli/web_dist/
+      node scripts/build/node-deps.mjs --source "$PWD" --workspace ui-tui --workspace web
+
+      # The dashboard build needs prepared icons (Dockerfile "icons" stage).
+      python3 -m venv "$TOOLS/icons-venv"
+      "$TOOLS/icons-venv/bin/pip" install --quiet pillow==13.0.0 resvg-py==0.5.0 defusedxml
+      "$TOOLS/icons-venv/bin/python" -I scripts/generate_icons.py --source "$PWD" --out "$TOOLS/icons"
 
       # --- Ink/React TUI ---
-      # The dashboard's Chat tab is the TUI driven over a PTY. Without this the
-      # snap has no TUI at all and every Chat connection dies with
-      #   "Chat unavailable: 1" / "the TUI workspace is missing"
-      # because hermes falls back to looking for a ui-tui/ source checkout at
-      # <site-packages>/ui-tui, which a wheel never ships.
-      #
-      # scripts/build.mjs bundles src/entry.tsx into ONE self-contained
-      # dist/entry.js, so shipping that single file is enough — no node_modules
-      # at runtime. hermes_cli/tui_dist/entry.js is the path _find_bundled_tui()
-      # probes, and is exactly how the Docker and Nix builds ship it.
-      # Staged as <dir>/dist/entry.js and pointed at by HERMES_TUI_DIR (set in
-      # hermes-env). NOT hermes_cli/tui_dist/: _find_bundled_tui() resolves
-      # that relative to hermes_cli/__file__, i.e. inside site-packages, whose
-      # path embeds the Python version — verified NOT FOUND in 0.17.0 when
-      # staged at $SNAP/hermes_cli/tui_dist. HERMES_TUI_DIR is the supported
-      # knob and needs no version-dependent path.
-      (cd ui-tui && npm run build:ink && npm run build)
-      mkdir -p $CRAFT_PART_INSTALL/ui-tui/dist
-      cp -r ui-tui/dist/* $CRAFT_PART_INSTALL/ui-tui/dist/
+      # The dashboard's Chat tab is the TUI driven over a PTY; without it every
+      # Chat connection dies with "the TUI workspace is missing". The product
+      # is a self-contained dist/entry.js, staged at $SNAP/ui-tui and found via
+      # HERMES_TUI_DIR (set in hermes-env), exactly as the Docker image ships it.
+      node scripts/build/tui.mjs --source "$PWD" --out "$CRAFT_PART_INSTALL/ui-tui"
       test -f "$CRAFT_PART_INSTALL/ui-tui/dist/entry.js"
 
-  
+      # --- dashboard SPA --- (HERMES_WEB_DIST points here, set in hermes-env)
+      node scripts/build/web.mjs --source "$PWD" --icons "$TOOLS/icons" --out "$CRAFT_PART_INSTALL/hermes_cli/web_dist"
+      test -f "$CRAFT_PART_INSTALL/hermes_cli/web_dist/index.html"
+
   hermes:
     plugin: python
     after: [web-frontend]
@@ -294,9 +317,9 @@ parts:
     override-build: |
       set -eux
 
-      # 22.x matches package.json "engines": {"node": ">=22.22.0"}. The old
-      # part pinned 20, which contradicted the repo's own requirement.
-      NODE_VER=22.22.0
+      # Runtime node for agent-browser and the TUI: package.json now requires
+      # "node": ">=26", and pm/lock.json pins 26.12.1.
+      NODE_VER=26.12.1
       # CRAFT_ARCH_BUILD_FOR is the current name; CRAFT_TARGET_ARCH is
       # deprecated in snapcraft 9 and warns on every run.
       BUILD_ARCH="${CRAFT_ARCH_BUILD_FOR:-${CRAFT_TARGET_ARCH:-amd64}}"

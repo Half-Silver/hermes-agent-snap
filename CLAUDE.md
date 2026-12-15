@@ -10,7 +10,7 @@ So there are two hats here:
 - **Upstream Hermes development** — the Python agent itself (`run_agent.py`, `cli.py`, `tools/`, `gateway/`, …). Periodically merged from `upstream/main`.
 - **Snap/deployment packaging** — `snap/` and the `SNAP-CONFIG.md` / `NUC-DEPLOYMENT-LOG.md` docs. This is the fork's reason to exist and is **not** in upstream.
 
-Note `pyproject.toml` tracks upstream while the snap (`snap/snapcraft.yaml`) versions independently — currently `0.19.0`. GitHub workflows are disabled in this fork (see `.github/workflows-disabled/`); CI does not run here, so run checks locally.
+Note `pyproject.toml` tracks upstream while the snap (`snap/snapcraft.yaml`) versions independently — currently `0.20.0`. GitHub workflows are disabled in this fork (see `.github/workflows-disabled/`); CI does not run here, so run checks locally.
 
 ## Read AGENTS.md first
 
